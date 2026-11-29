@@ -1,9 +1,12 @@
 import logging
+from asyncio import TimeoutError as AsyncioTimeoutError
 from asyncio import gather, wait_for
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from time import time
+from typing import Literal
 
-from .models import Torrent
+from .models import Torrent, dedupe_torrents
 from .parser import (
     POPULAR_SOURCES,
     SourceParser,
@@ -44,49 +47,70 @@ SOURCE_TIMEOUT: float = (
     30.0  # hard cap per source per request (yts mirror alone can take ~20s)
 )
 
+
+SourceStatus = Literal["ok", "empty", "timeout", "error"]
+
+
+@dataclass(frozen=True)
+class SourceOutcome:
+    """Non-sensitive status for one search source."""
+
+    source: str
+    status: SourceStatus
+    rows: int = 0
+
+
 # Fresh window shared by the per-source listings and the aggregate popular
 # cache. Once it expires, the next popular request refetches the stale sources
 # before answering; a failed refetch falls back to the last known-good listing.
 POPULAR_TTL: float = 300.0
+POPULAR_STALE_MAX: float = 24 * 3600.0
 # source -> (fetched_at, per_source used for the fetch, listing text)
 _popular_cache: dict[str, tuple[float, int | None, str]] = {}
 
 
-async def _scrape_source(source: str, parser: SourceParser, query: str) -> str | None:
+async def _scrape_source_outcome(
+    source: str, parser: SourceParser, query: str
+) -> tuple[str | None, SourceOutcome]:
     started = time()
     try:
         processed_text = await wait_for(parser(query), timeout=SOURCE_TIMEOUT)
+        rows = max(processed_text.count("\n"), 0)
         logger.debug(
             "Source %s returned %d rows in %.2fs.",
             source,
-            max(processed_text.count("\n") - 1, 0),
+            rows,
             time() - started,
         )
-        return f"SOURCE -> {source}\n{processed_text}"
+        status = "empty" if processed_text == "No results" else "ok"
+        return f"SOURCE -> {source}\n{processed_text}", SourceOutcome(
+            source, status, rows
+        )
+    except (TimeoutError, AsyncioTimeoutError):
+        logger.warning("Source %s timed out after %.1fs.", source, SOURCE_TIMEOUT)
+        return None, SourceOutcome(source, "timeout")
     except Exception as e:  # noqa: BLE001 - keep the source out of the search
         logger.warning("Error scraping %s for query '%r': %s", source, query, e)
-        return None
+        return None, SourceOutcome(source, "error")
 
 
-async def scrape_torrents(query: str, sources: list[str] | None = None) -> list[str]:
-    """
-    Fetch torrents from all enabled sources in parallel.
-
-    Args:
-        query: Search query.
-        sources: List of valid sources to fetch from.
-
-    Returns:
-        A list of text results.
-    """
-    await ensure_trackers()
+async def scrape_torrents_detailed(
+    query: str, sources: list[str] | None = None
+) -> tuple[list[str], tuple[SourceOutcome, ...]]:
+    """Fetch all sources and return texts plus non-sensitive outcomes."""
     enabled = [
         (name, parser)
         for name, parser in WEBSITES.items()
         if sources is None or name in sources
     ]
-    results = await gather(*(_scrape_source(s, p, query) for s, p in enabled))
-    return [r for r in results if r is not None]
+    if not enabled:
+        return [], ()
+    await ensure_trackers()
+    results = await gather(
+        *(_scrape_source_outcome(name, parser, query) for name, parser in enabled)
+    )
+    texts = [text for text, _ in results if text is not None]
+    return texts, tuple(outcome for _, outcome in results)
 
 
 async def _fetch_popular_text(
@@ -98,7 +122,7 @@ async def _fetch_popular_text(
         logger.debug(
             "Popular source %s returned %d rows in %.2fs.",
             name,
-            max(text.count("\n") - 1, 0),
+            max(text.count("\n"), 0),
             time() - started,
         )
         return f"SOURCE -> {name}\n{text}"
@@ -138,7 +162,11 @@ async def _popular_source(
         return text
     # Failed refresh: keep the source in the listing with its last known-good
     # text when that text covers the request, instead of dropping the section.
-    if entry is not None and _popular_covers(entry[1], per_source):
+    if (
+        entry is not None
+        and _popular_covers(entry[1], per_source)
+        and time() - entry[0] < POPULAR_STALE_MAX
+    ):
         return entry[2]
     return None
 
@@ -167,22 +195,35 @@ async def popular_torrents(
         A list of torrent results ranked by seeders + leechers.
     """
     start_time = time()
-    await ensure_trackers()
     enabled = [
         (name, fn)
         for name, fn in POPULAR_SOURCES.items()
         if sources is None or name in sources
     ]
+    if not enabled:
+        return []
+    await ensure_trackers()
     results = await gather(
         *(_popular_source(name, fn, per_source, refresh) for name, fn in enabled)
     )
     torrents: list[Torrent] = []
     for text in results:
-        if text is None:
-            continue
-        found = extract_torrents([text])
-        found.sort(key=lambda torrent: torrent.seeders + torrent.leechers, reverse=True)
-        torrents.extend(found[:per_source])
+        if text is not None:
+            torrents.extend(extract_torrents([text]))
+    torrents = dedupe_torrents(torrents)
+    if per_source is not None:
+        grouped: dict[str, list[Torrent]] = {}
+        for torrent in torrents:
+            grouped.setdefault(torrent.source or "", []).append(torrent)
+        torrents = [
+            torrent
+            for group in grouped.values()
+            for torrent in sorted(
+                group,
+                key=lambda item: item.seeders + item.leechers,
+                reverse=True,
+            )[:per_source]
+        ]
     torrents.sort(key=lambda torrent: torrent.seeders + torrent.leechers, reverse=True)
     logger.info(
         "Extracted %d popular torrents in %.2f sec.", len(torrents), time() - start_time
@@ -204,16 +245,24 @@ async def search_torrents(
     Returns:
         A list of torrent results.
     """
+    return (await search_torrents_detailed(query, sources=sources))[0]
+
+
+async def search_torrents_detailed(
+    query: str,
+    sources: list[str] | None = None,
+) -> tuple[list[Torrent], tuple[SourceOutcome, ...]]:
+    """Search all enabled sources and return torrents plus source outcomes."""
     start_time = time()
-    scraped_results: list[str] = await scrape_torrents(query, sources=sources)
+    scraped_results, outcomes = await scrape_torrents_detailed(query, sources=sources)
     try:
         torrents = extract_torrents(scraped_results)
     except Exception:  # noqa: BLE001 - degrade to empty result set
         logger.warning(
             "Failed to extract results for query '%s'. Returning empty list.", query
         )
-        return []
+        return [], outcomes
     logger.info(
         "Extracted %d torrents in %.2f sec.", len(torrents), time() - start_time
     )
-    return torrents
+    return torrents, outcomes

@@ -1,3 +1,5 @@
+from base64 import b32encode
+
 import pytest
 
 from torrent_search.wrapper.utils import MAX_QUERY_BYTES, Compress62, prune_magnet
@@ -36,10 +38,12 @@ def test_prune_magnet_display_name_override_is_url_encoded() -> None:
     )
 
 
-def test_prune_magnet_passthrough_when_not_a_btih_magnet() -> None:
-    assert prune_magnet("magnet:?dn=x") == "magnet:?dn=x"  # no info hash
-    assert prune_magnet("https://example.com/a") == "https://example.com/a"
+def test_prune_magnet_fails_closed_without_exactly_one_btih() -> None:
+    assert prune_magnet("magnet:?dn=x") == ""
+    assert prune_magnet("https://example.com/a") == ""
     assert prune_magnet("") == ""
+    assert prune_magnet(f"magnet:?xt=urn:sha1:{HASH}") == ""
+    assert prune_magnet(f"magnet:?xt={HASH}") == ""
 
 
 def test_prune_magnet_rejects_percent_encoded_parameter_injection() -> None:
@@ -49,7 +53,7 @@ def test_prune_magnet_rejects_percent_encoded_parameter_injection() -> None:
         + HASH
         + "%26tr%3Dudp%3A%2F%2Fevil.example%3A80%2Fannounce"
     )
-    assert prune_magnet(magnet) == magnet  # unchanged: xt is not a bare hash
+    assert prune_magnet(magnet) == ""
 
 
 def test_prune_magnet_reads_uppercase_dn() -> None:
@@ -58,11 +62,18 @@ def test_prune_magnet_reads_uppercase_dn() -> None:
 
 
 def test_prune_magnet_accepts_base32_info_hash() -> None:
-    hash32 = "A" * 32
+    hash32 = b32encode(bytes.fromhex(HASH)).decode()
     assert (
         prune_magnet(f"magnet:?xt=urn:btih:{hash32}&dn=x&tr=udp%3A%2F%2Ft")
         == f"magnet:?xt=urn:btih:{hash32}&dn=x"
     )
+
+
+def test_prune_magnet_accepts_equivalent_hashes_and_rejects_zero() -> None:
+    base32 = b32encode(bytes.fromhex(HASH)).decode()
+    magnet = f"magnet:?xt=urn:btih:{HASH}&xt=urn:btih:{base32}&dn=x"
+    assert prune_magnet(magnet) == f"magnet:?xt=urn:btih:{HASH}&dn=x"
+    assert prune_magnet(f"magnet:?xt=urn:btih:{'0' * 40}") == ""
 
 
 def test_prune_magnet_without_dn_yields_hash_only() -> None:

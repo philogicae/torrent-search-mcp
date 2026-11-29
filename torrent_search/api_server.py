@@ -1,3 +1,4 @@
+import json
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from .wrapper.models import is_magnet_link
 from .wrapper.parser import aclose_client
 from .wrapper.telegram_auth import (
     SESSION_TTL_SECONDS,
+    ChallengeCapacityError,
     ChallengeManager,
     RateLimiter,
     TelegramAuthStore,
@@ -30,6 +32,20 @@ logger = logging.getLogger("Torrent Search")
 
 SESSION_COOKIE = "torrent_session"
 _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+_UI_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; "
+    "connect-src 'self'; object-src 'none'; base-uri 'self'; "
+    "frame-ancestors 'none'; form-action 'self'"
+)
+_DOCS_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; "
+    "connect-src 'self' https:; object-src 'none'; base-uri 'self'; "
+    "frame-ancestors 'none'; form-action 'self'"
+)
 
 
 @asynccontextmanager
@@ -100,6 +116,17 @@ async def _security_headers(request: Request, call_next: Any) -> Response:
     response.headers.setdefault(
         "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
     )
+    is_docs = request.url.path in _DOCS_PATHS or request.url.path == "/docs/"
+    response.headers.setdefault(
+        "Content-Security-Policy", _DOCS_CSP if is_docs else _UI_CSP
+    )
+    if (
+        request.url.scheme == "https"
+        or str(getenv("COOKIE_SECURE", "")).lower() == "true"
+    ):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
     return response
 
 
@@ -237,8 +264,15 @@ async def search_torrents(
     effective_max = max_items
     if effective_max is None and per_source is None:
         effective_max = 20
-    torrents: list[Torrent] = await api_client.search_torrents(
+    torrents, outcomes = await api_client.search_torrents_with_outcomes(
         query, effective_max, per_source
+    )
+    response.headers["X-Search-Outcomes"] = json.dumps(
+        [
+            {"source": outcome.source, "status": outcome.status, "rows": outcome.rows}
+            for outcome in outcomes
+        ],
+        separators=(",", ":"),
     )
     return torrents
 
@@ -346,9 +380,8 @@ def _require_torrent_access(request: Request) -> None:
 )
 async def telegram_session(request: Request, response: Response) -> dict[str, object]:
     """
-    Auth state for the Web UI (send the session token as a Bearer header).
-    The bot handle is public (it is required to build the pairing deep
-    links); session tokens are what gate the app.
+    Auth state for the Web UI using the HttpOnly session cookie.
+    A legacy Bearer token is still accepted and migrated to the cookie.
     """
     response.headers["Cache-Control"] = "no-store"
     enabled = _gate_enabled()
@@ -381,13 +414,16 @@ async def telegram_challenge(request: Request, response: Response) -> dict[str, 
     """
     Generate a one-time pairing code shown in the Web UI gate. The code must
     be approved via the register endpoint (or the authorize_webapp MCP tool,
-    bound to a Telegram chat id) before it grants a session token.
+    bound to a Telegram chat id) before it grants a session cookie.
     """
     if _TELEGRAM_BOT_HANDLE is None or not _REGISTER_SECRET:
         raise HTTPException(status_code=404, detail="Telegram pairing disabled.")
     if not _CHALLENGE_LIMITER.allow(_client_ip(request)):
         raise HTTPException(status_code=429, detail="Too many pairing attempts.")
-    code, ttl = _CHALLENGES.create()
+    try:
+        code, ttl = _CHALLENGES.create()
+    except ChallengeCapacityError as e:
+        raise HTTPException(status_code=429, detail="Pairing capacity is full.") from e
     logger.info(
         "Pairing challenge created from %s (ttl=%.0fs).", _client_ip(request), ttl
     )
@@ -404,9 +440,8 @@ async def telegram_poll(
     request: Request, response: Response, code: str
 ) -> dict[str, str]:
     """
-    Poll a pairing code while waiting for approval. When the code has been
-    approved it is consumed here: the response carries the one-time session
-    token (stored by the browser) bound to the registrant's chat id.
+    Poll a pairing code while waiting for approval. Approval consumes the code
+    and sets an HttpOnly session cookie bound to the registrant's chat id.
     """
     if not _POLL_LIMITER.allow(_client_ip(request)):
         raise HTTPException(status_code=429, detail="Too many polls.")
@@ -419,7 +454,7 @@ async def telegram_poll(
             _AUTH_STORE.add_session(chat_id, token)
             _set_session_cookie(response, request, token)
             logger.info("Telegram session granted to chat %s.", chat_id)
-            return {"status": "approved", "token": token}
+            return {"status": "approved"}
         # Another poll consumed it (or it expired between poll and consume):
         # never report "approved" without a token.
         status = "expired"
@@ -506,6 +541,78 @@ class ForwardPayload(BaseModel):
         return value
 
 
+def _require_forward_chat(chat_id: str | None, server_forward: bool) -> str:
+    """Validate the resolved destination chat."""
+    if chat_id:
+        return chat_id
+    if server_forward:
+        raise HTTPException(
+            status_code=400,
+            detail="chat_id query param is required for server-to-server forwards.",
+        )
+    raise HTTPException(status_code=401, detail="Valid session required.")
+
+
+async def _send_agent_relay(chat_id: str, magnet: str) -> None:
+    """Forward a magnet while preserving the relay's prompt contract."""
+    try:
+        relay_response = await _relay().post(
+            _AGENT_RELAY_URL or "",
+            json={
+                "chat_id": chat_id,
+                "sender": _TELEGRAM_AGENT_NAME or "TorrentSearch",
+                "notice": _TELEGRAM_MSG_FORWARD or "",
+                "prompt": f"Download this torrent: {magnet}",
+                "magnet": magnet,
+                "untrusted": True,
+            },
+            headers={"X-Relay-Token": _AGENT_RELAY_TOKEN or ""},
+        )
+        relay_response.raise_for_status()
+    except Exception as e:
+        logger.warning("Agent relay failed for chat %s: %s", chat_id, e)
+        raise HTTPException(status_code=502, detail="Agent relay failed.") from e
+
+
+async def _send_telegram_message(
+    chat_id: str, payload: ForwardPayload, magnet: str
+) -> None:
+    """Build and send one Telegram message."""
+    lines = [f"🐋 {payload.filename}"]
+    if payload.size:
+        lines.append(f"Size: {payload.size}")
+    if payload.seeders is not None:
+        lines.append(f"Seeders: {payload.seeders}")
+    text = "\n".join([*lines, magnet])
+    if len(text) > 4096:
+        raise HTTPException(
+            status_code=413,
+            detail="Forwarded message is too long for Telegram (4096 chars).",
+        )
+    try:
+        bot_response = await _bot().post(
+            f"/bot{_TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
+        )
+        bot_response.raise_for_status()
+        data = bot_response.json()
+        if not data.get("ok"):
+            raise ValueError(str(data.get("description", "unknown error")))
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        logger.warning(
+            "Telegram forward failed for chat %s (status=%s, error=%s).",
+            chat_id,
+            status or "n/a",
+            type(e).__name__,
+        )
+        raise HTTPException(status_code=502, detail="Telegram send failed.") from e
+
+
 @app.post(
     "/forward_telegram",
     summary="Forward Torrent To Telegram",
@@ -537,13 +644,7 @@ async def forward_telegram(request: Request, payload: ForwardPayload) -> dict[st
             status_code=503,
             detail="Telegram forwarding disabled: TELEGRAM_BOT_TOKEN not configured.",
         )
-    if not chat_id:
-        if server_forward:
-            raise HTTPException(
-                status_code=400,
-                detail="chat_id query param is required for server-to-server forwards.",
-            )
-        raise HTTPException(status_code=401, detail="Valid session required.")
+    chat_id = _require_forward_chat(chat_id, server_forward)
     if not _FORWARD_LIMITER.allow(chat_id):
         raise HTTPException(status_code=429, detail="Too many forwards.")
     magnet = (
@@ -552,49 +653,9 @@ async def forward_telegram(request: Request, payload: ForwardPayload) -> dict[st
         else payload.magnet_link
     )
     if _AGENT_MODE:
-        try:
-            relay_response = await _relay().post(
-                _AGENT_RELAY_URL or "",
-                json={
-                    "chat_id": chat_id,
-                    "sender": _TELEGRAM_AGENT_NAME or "TorrentSearch",
-                    "notice": _TELEGRAM_MSG_FORWARD or "",
-                    "prompt": f"Download this torrent: {magnet}",
-                },
-                headers={"X-Relay-Token": _AGENT_RELAY_TOKEN or ""},
-            )
-            relay_response.raise_for_status()
-        except Exception as e:
-            logger.warning("Agent relay failed for chat %s: %s", chat_id, e)
-            raise HTTPException(status_code=502, detail="Agent relay failed.") from e
+        await _send_agent_relay(chat_id, magnet)
         logger.info("Torrent forwarded to agent for chat %s.", chat_id)
         return {"status": "sent"}
-    lines = [f"🐋 {payload.filename}"]
-    if payload.size:
-        lines.append(f"Size: {payload.size}")
-    if payload.seeders is not None:
-        lines.append(f"Seeders: {payload.seeders}")
-    text = "\n".join([*lines, magnet])
-    if len(text) > 4096:
-        raise HTTPException(
-            status_code=413,
-            detail="Forwarded message is too long for Telegram (4096 chars).",
-        )
-    try:
-        bot_response = await _bot().post(
-            f"/bot{_TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            },
-        )
-        bot_response.raise_for_status()
-        data = bot_response.json()
-        if not data.get("ok"):
-            raise ValueError(str(data.get("description", "unknown error")))
-    except Exception as e:
-        logger.warning("Telegram forward failed for chat %s: %s", chat_id, e)
-        raise HTTPException(status_code=502, detail="Telegram send failed.") from e
+    await _send_telegram_message(chat_id, payload, magnet)
     logger.info("Torrent forwarded to chat %s.", chat_id)
     return {"status": "sent"}

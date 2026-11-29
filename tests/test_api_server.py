@@ -1,5 +1,6 @@
 """API server tests with a mocked search API."""
 
+import json
 from typing import Any
 
 import pytest
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from torrent_search import api_server
 from torrent_search.wrapper.models import Torrent
+from torrent_search.wrapper.scraper import SourceOutcome
 
 
 def _torrent(magnet: str = f"magnet:?xt=urn:btih:{'a' * 40}&dn=x") -> Torrent:
@@ -25,13 +27,15 @@ def _torrent(magnet: str = f"magnet:?xt=urn:btih:{'a' * 40}&dn=x") -> Torrent:
 def client(monkeypatch: Any) -> TestClient:
     async def fake_search(
         query: str, max_items: int | None = 10, per_source: int | None = None
-    ) -> list[Torrent]:
-        return [_torrent()]
+    ) -> tuple[list[Torrent], tuple[SourceOutcome, ...]]:
+        return [_torrent()], (SourceOutcome("nyaa.si", "ok", 1),)
 
     async def fake_get(torrent_id: str) -> str | None:
         return "magnet:?xt=urn:btih:aaaa&dn=x"
 
-    monkeypatch.setattr(api_server.api_client, "search_torrents", fake_search)
+    monkeypatch.setattr(
+        api_server.api_client, "search_torrents_with_outcomes", fake_search
+    )
     monkeypatch.setattr(api_server.api_client, "get_torrent", fake_get)
     return TestClient(api_server.app)
 
@@ -46,12 +50,20 @@ def test_webui_served_at_root(client: TestClient) -> None:
     assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["referrer-policy"] == "no-referrer"
     assert "geolocation=()" in response.headers["permissions-policy"]
+    assert "default-src 'self'" in response.headers["content-security-policy"]
+    assert "https://unpkg.com" not in response.text
+    assert "indexed-cache" not in response.text
+    assert "/static/vendor/oat.min.js" in response.text
     # UI affordances shipped with the redesign.
     for marker in (
         "loading-label",
         "- OR -",
         "Copy Prompt",
         "data-sort=name",
+        "search-status",
+        "error-state",
+        "data-tile-toggle",
+        "data-show-more",
         "class=brand",
         "href=/",
     ):
@@ -65,6 +77,20 @@ def test_static_telegram_icon(client: TestClient) -> None:
     assert response.text.startswith("<svg")
 
 
+def test_docs_csp_allows_swagger_and_redoc(client: TestClient) -> None:
+    for path in ("/docs", "/redoc"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert "https://cdn.jsdelivr.net" in response.headers["content-security-policy"]
+
+
+def test_vendored_browser_dependencies(client: TestClient) -> None:
+    for name in ("oat.min.js", "oat.min.css", "qrcode.js"):
+        response = client.get(f"/static/vendor/{name}")
+        assert response.status_code == 200
+        assert response.content
+
+
 def test_search_torrents_endpoint(client: TestClient) -> None:
     response = client.post("/torrent/search", params={"query": "show s01e01"})
     assert response.status_code == 200
@@ -76,6 +102,9 @@ def test_search_torrents_endpoint(client: TestClient) -> None:
     assert len(body) == 1
     assert body[0]["filename"] == "Show S01E01 1080p"
     assert body[0]["source"] == "nyaa.si"
+    assert json.loads(response.headers["x-search-outcomes"]) == [
+        {"source": "nyaa.si", "status": "ok", "rows": 1}
+    ]
 
 
 def test_search_torrents_per_source_endpoint(monkeypatch: Any) -> None:
@@ -83,11 +112,13 @@ def test_search_torrents_per_source_endpoint(monkeypatch: Any) -> None:
 
     async def fake_search(
         query: str, max_items: int | None = None, per_source: int | None = None
-    ) -> list[Torrent]:
+    ) -> tuple[list[Torrent], tuple[SourceOutcome, ...]]:
         seen.update(query=query, max_items=max_items, per_source=per_source)
-        return [_torrent()]
+        return [_torrent()], (SourceOutcome("nyaa.si", "ok", 1),)
 
-    monkeypatch.setattr(api_server.api_client, "search_torrents", fake_search)
+    monkeypatch.setattr(
+        api_server.api_client, "search_torrents_with_outcomes", fake_search
+    )
     client = TestClient(api_server.app)
 
     response = client.post("/torrent/search", params={"query": "show", "per_source": 2})

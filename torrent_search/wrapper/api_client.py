@@ -2,14 +2,20 @@ import logging
 from asyncio import Task, create_task, shield
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from hashlib import sha256
 from os import getenv
 from sys import argv
 from typing import Any, ClassVar
 
 from aiocache import cached
 
-from .models import Cache, Torrent
-from .scraper import POPULAR_TTL, WEBSITES, search_torrents
+from .models import Cache, Torrent, dedupe_torrents
+from .scraper import (
+    POPULAR_TTL,
+    WEBSITES,
+    SourceOutcome,
+    search_torrents_detailed,
+)
 from .scraper import popular_torrents as scrape_popular_torrents
 
 logger = logging.getLogger("Torrent Search")
@@ -45,19 +51,55 @@ def displayed_sources(names: list[str]) -> list[str]:
     return seen
 
 
-def _health(torrent: Torrent) -> int:
-    return torrent.seeders + torrent.leechers
+def _prepare_search_results(
+    torrents: list[Torrent],
+    query: str,
+    max_items: int | None,
+    per_source: int | None,
+) -> list[Torrent]:
+    torrents = dedupe_torrents(torrents)
+    if per_source is not None:
+        grouped: dict[str, list[Torrent]] = {}
+        for torrent in torrents:
+            grouped.setdefault(torrent.source or "", []).append(torrent)
+        spread: list[Torrent] = []
+        for group in grouped.values():
+            group.sort(
+                key=lambda torrent: torrent.seeders + torrent.leechers, reverse=True
+            )
+            spread.extend(group[:per_source])
+        torrents = spread
+    torrents = sorted(
+        torrents, key=lambda torrent: torrent.seeders + torrent.leechers, reverse=True
+    )
+    if max_items is not None:
+        torrents = torrents[:max_items]
+    prepared = [torrent.model_copy(deep=True) for torrent in torrents]
+    for torrent in prepared:
+        torrent.source = display_source(torrent.source or "")
+        torrent.prepend_info(query, max_items if max_items is not None else 0)
+    return prepared
 
 
-def _dedupe_by_info_hash(torrents: list[Torrent]) -> list[Torrent]:
-    """Keep the healthiest copy when several sources expose the same torrent."""
-    best: dict[str, Torrent] = {}
-    for torrent in torrents:
-        key = torrent.info_hash or torrent.id
-        current = best.get(key)
-        if current is None or _health(torrent) > _health(current):
-            best[key] = torrent
-    return list(best.values())
+def _prepare_popular_results(
+    torrents: list[Torrent], per_source: int | None
+) -> list[Torrent]:
+    prepared = [torrent.model_copy(deep=True) for torrent in torrents]
+    for torrent in prepared:
+        torrent.source = display_source(torrent.source or "")
+        torrent.prepend_info("", per_source or 0)
+    return prepared
+
+
+def _matches_reference(torrent: Torrent, source: str, ref_id: str) -> bool:
+    if display_source(torrent.source or "") != display_source(source):
+        return False
+    if torrent.info_hash == ref_id:
+        return True
+    return (
+        torrent.magnet_link is not None
+        and sha256(torrent.magnet_link.encode()).hexdigest()[:10] == ref_id
+    )
 
 
 def popular_key_builder(fn: Any, *args: Any, **kwargs: Any) -> str:
@@ -86,21 +128,26 @@ class TorrentSearchApi:
             return await shield(existing)
         task = create_task(factory())
         self._inflight[key] = task
-        try:
-            return await task
-        finally:
-            self._inflight.pop(key, task)
+
+        def discard(finished: Task[Any]) -> None:
+            if self._inflight.get(key) is task:
+                self._inflight.pop(key, None)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(discard)
+        return await shield(task)
 
     def available_sources(self) -> list[str]:
         """Get the list of available torrent sources (display domains)."""
         return displayed_sources(SOURCES)
 
-    async def search_torrents(
+    async def search_torrents_with_outcomes(
         self,
         query: str,
         max_items: int | None = 20,
         per_source: int | None = None,
-    ) -> list[Torrent]:
+    ) -> tuple[list[Torrent], tuple[SourceOutcome, ...]]:
         """
         Search for torrents on available sources.
 
@@ -118,36 +165,35 @@ class TorrentSearchApi:
         Returns:
             A list of torrent results.
         """
+        if len(query) > 200:
+            raise ValueError("query must contain at most 200 characters")
+        if max_items is not None and not 1 <= max_items <= 200:
+            raise ValueError("max_items must be between 1 and 200")
+        if per_source is not None and not 1 <= per_source <= 200:
+            raise ValueError("per_source must be between 1 and 200")
         query = " ".join(query.split()).lower()
-        found_torrents = await self._single_flight(
-            f"search:{query}:{max_items}",
-            lambda: search_torrents(query, SOURCES),
+        found_torrents, outcomes = await self._single_flight(
+            f"search:{query}",
+            lambda: search_torrents_detailed(query, SOURCES),
         )
-        found_torrents = _dedupe_by_info_hash(found_torrents)
-
-        if per_source is not None:
-            grouped: dict[str, list[Torrent]] = {}
-            for torrent in found_torrents:
-                grouped.setdefault(torrent.source or "", []).append(torrent)
-            spread: list[Torrent] = []
-            for group in grouped.values():
-                group.sort(key=_health, reverse=True)
-                spread.extend(group[:per_source])
-            found_torrents = spread
-
-        found_torrents = sorted(found_torrents, key=_health, reverse=True)
-        if max_items is not None:
-            found_torrents = found_torrents[:max_items]
-
-        for torrent in found_torrents:
-            torrent.source = display_source(torrent.source or "")
-            # A 0 marker means "uncapped" (per_source-only searches); ids stay
-            # decodable and get_torrent can re-run the same uncapped search.
-            torrent.prepend_info(query, max_items if max_items is not None else 0)
-
+        found_torrents = _prepare_search_results(
+            found_torrents, query, max_items, per_source
+        )
         self.CACHE.clean()  # Clean cache routine
         self.CACHE.update(found_torrents)
-        return found_torrents
+        return found_torrents, outcomes
+
+    async def search_torrents(
+        self,
+        query: str,
+        max_items: int | None = 20,
+        per_source: int | None = None,
+    ) -> list[Torrent]:
+        """Search torrents and return only the result list."""
+        torrents, _ = await self.search_torrents_with_outcomes(
+            query, max_items, per_source
+        )
+        return torrents
 
     @cached(ttl=POPULAR_TTL, key_builder=popular_key_builder)  # 5min
     async def _popular_cached(self, per_source: int | None = 20) -> list[Torrent]:
@@ -160,14 +206,11 @@ class TorrentSearchApi:
         found_torrents = await self._single_flight(
             # Refreshes never coalesce with a cached scrape already running.
             f"popular:{per_source}:{refresh}",
-            lambda: scrape_popular_torrents(per_source=per_source, refresh=refresh),
+            lambda: scrape_popular_torrents(
+                sources=SOURCES, per_source=per_source, refresh=refresh
+            ),
         )
-
-        for torrent in found_torrents:
-            torrent.source = display_source(torrent.source or "")
-            # Empty query marker: ids stay decodable but are not re-searchable
-            torrent.prepend_info("", per_source or 0)
-
+        found_torrents = _prepare_popular_results(found_torrents, per_source)
         self.CACHE.clean()  # Clean cache routine
         self.CACHE.update(found_torrents)
         return found_torrents
@@ -208,11 +251,11 @@ class TorrentSearchApi:
         """
         found_torrent: Torrent | None = self.CACHE.get(torrent_id)
 
-        query, max_items = "", None
+        query, source, ref_id = "", "", ""
         with suppress(Exception):
-            query, encoded_max, _, _ = Torrent.extract_info(torrent_id)
-            # 0 is the "uncapped" marker written for per_source-only searches.
-            max_items = None if encoded_max == 0 else encoded_max
+            query, encoded_max, source, ref_id = Torrent.extract_info(torrent_id)
+            if len(query) > 200 or encoded_max < 0 or encoded_max > 200:
+                return None
         if not query and not found_torrent:
             # Garbage ids, or popular-listing ids whose cache entry expired
             # (they carry no query marker and cannot be re-searched).
@@ -220,9 +263,15 @@ class TorrentSearchApi:
             return None
 
         if not found_torrent:  # Missing or uncached
-            torrents: list[Torrent] = await self.search_torrents(query, max_items)
+            torrents: list[Torrent] = await self.search_torrents(query, None)
             found_torrent = next(
-                (torrent for torrent in torrents if torrent.id == torrent_id), None
+                (
+                    torrent
+                    for torrent in torrents
+                    if torrent.id == torrent_id
+                    or _matches_reference(torrent, source, ref_id)
+                ),
+                None,
             )
 
         self.CACHE.clean()  # Clean cache routine

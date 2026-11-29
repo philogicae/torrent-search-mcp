@@ -1,5 +1,6 @@
 import re
 import zlib
+from base64 import b32decode
 from urllib.parse import parse_qs, quote, unquote
 
 import base62
@@ -12,28 +13,38 @@ MAX_QUERY_BYTES = 4096
 _BTIH = re.compile(r"urn:btih:(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})\Z", re.IGNORECASE)
 
 
+def _canonical_btih(value: str) -> str | None:
+    if not _BTIH.fullmatch(value):
+        return None
+    raw = value[len("urn:btih:") :]
+    normalized = raw.lower() if len(raw) == 40 else b32decode(raw.upper()).hex()
+    return None if normalized == "0" * 40 else normalized
+
+
 def prune_magnet(magnet: str, display_name: str | None = None) -> str:
     """Reduce a magnet link to ``magnet:?xt=urn:btih:<hash>&dn=<quoted name>``.
 
     All ``&tr=`` trackers (and any other parameters) are stripped. The display
     name defaults to the decoded original ``dn``; passing ``display_name``
-    overrides it. Returns the input unchanged when no valid btih info hash
-    exists. The info hash is validated so a crafted ``xt`` value cannot smuggle
-    extra magnet parameters (e.g. a tracker) through percent-decoding.
+    overrides it. Returns an empty string unless exactly one valid btih hash is
+    present, so pruning always fails closed.
     """
     if not magnet.lower().startswith("magnet:?"):
-        return magnet
+        return ""
     params = parse_qs(magnet[len("magnet:?") :], keep_blank_values=True)
-    xt = next(
-        (
-            values[0]
-            for key, values in params.items()
-            if key.lower() == "xt" and _BTIH.fullmatch(values[0])
-        ),
-        None,
-    )
-    if xt is None:
-        return magnet
+    hashes: set[str] = set()
+    first_valid: dict[str, str] = {}
+    for key, values in params.items():
+        if key.lower() != "xt":
+            continue
+        for value in values:
+            normalized = _canonical_btih(value)
+            if normalized is not None:
+                hashes.add(normalized)
+                first_valid.setdefault(normalized, value)
+    if len(hashes) != 1:
+        return ""
+    xt = first_valid[next(iter(hashes))]
     dn = next(
         (values[0] for key, values in params.items() if key.lower() == "dn"),
         "",

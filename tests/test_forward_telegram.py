@@ -222,6 +222,31 @@ def test_forward_maps_bot_failures_to_502(
     )
 
 
+def test_forward_does_not_log_bot_token(
+    paired: str, client: TestClient, monkeypatch: Any, caplog: Any
+) -> None:
+    request = httpx2.Request(
+        "POST", "https://api.telegram.org/botDUMMY_TOKEN/sendMessage"
+    )
+    response = httpx2.Response(400, request=request)
+
+    class FailingClient:
+        async def post(self, path: str, json: Any = None) -> Any:
+            raise httpx2.HTTPStatusError(
+                "bad request", request=request, response=response
+            )
+
+    monkeypatch.setattr(api_server, "_bot", lambda: FailingClient())
+    with caplog.at_level("WARNING", logger="Torrent Search"):
+        result = client.post(
+            "/forward_telegram",
+            json={"filename": FILENAME, "magnet_link": MAGNET},
+            headers={"Authorization": f"Bearer {paired}"},
+        )
+    assert result.status_code == 502
+    assert "DUMMY_TOKEN" not in caplog.text
+
+
 def test_forward_rate_limited_per_chat(
     paired: str, client: TestClient, monkeypatch: Any
 ) -> None:
@@ -251,8 +276,9 @@ class _FakeRelayClient:
         return _FakeBotResponse({}, fail=not self._ok)
 
 
+@pytest.mark.parametrize("prune", [False, True])
 def test_agent_mode_posts_to_agent_relay(
-    paired: str, client: TestClient, monkeypatch: Any
+    paired: str, client: TestClient, monkeypatch: Any, prune: bool
 ) -> None:
     """Relay URL + token set => payload POSTed to the agent's HTTP relay."""
     monkeypatch.setattr(api_server, "_TELEGRAM_AGENT_NAME", "My Agent")
@@ -260,6 +286,7 @@ def test_agent_mode_posts_to_agent_relay(
     monkeypatch.setattr(api_server, "_AGENT_RELAY_URL", "http://agent:4041/relay")
     monkeypatch.setattr(api_server, "_AGENT_RELAY_TOKEN", "relay-secret")
     monkeypatch.setattr(api_server, "_AGENT_MODE", True)
+    monkeypatch.setattr(api_server, "_PRUNE_MAGNET_LINKS", prune)
     fake_relay = _FakeRelayClient()
     monkeypatch.setattr(api_server, "_relay", lambda: fake_relay)
     api_server._FORWARD_LIMITER._events.pop(
@@ -277,7 +304,10 @@ def test_agent_mode_posts_to_agent_relay(
     assert call["json"]["chat_id"] == "12345"
     assert call["json"]["sender"] == "My Agent"
     assert call["json"]["notice"] == "Torrent received!"
-    assert call["json"]["prompt"] == f"Download this torrent: {MAGNET}"
+    expected = api_server.prune_magnet(MAGNET, FILENAME) if prune else MAGNET
+    assert call["json"]["prompt"] == f"Download this torrent: {expected}"
+    assert call["json"]["magnet"] == expected
+    assert call["json"]["untrusted"] is True
     assert call["headers"]["X-Relay-Token"] == "relay-secret"
 
 

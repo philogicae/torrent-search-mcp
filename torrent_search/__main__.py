@@ -1,6 +1,7 @@
 import argparse
 import logging
 import sys
+from os import getenv
 from typing import Any, cast
 
 import uvicorn
@@ -8,11 +9,18 @@ import uvicorn
 
 def _run_mcp(transport: str, host: str, port: int) -> None:
     """Import FastMCP only when an MCP transport is actually started."""
+    token = getenv("TORRENT_SEARCH_MCP_TOKEN", "")
+    if transport != "stdio" and token and len(token) < 32:
+        raise SystemExit("TORRENT_SEARCH_MCP_TOKEN must contain at least 32 characters")
     from .mcp_server import mcp
 
     if transport == "stdio":
         mcp.run(transport="stdio")
     else:
+        if not token and host not in {"127.0.0.1", "localhost", "::1"}:
+            logging.getLogger(__name__).warning(
+                "MCP HTTP/SSE is unauthenticated; set TORRENT_SEARCH_MCP_TOKEN for exposed deployments."
+            )
         mcp.run(transport=cast(Any, transport), host=host, port=port)
 
 
@@ -71,6 +79,8 @@ def main() -> None:
 
         run(TorrentSearchApi().cli(args.query))
     elif args.mode == "api":
+        if args.workers != 1:
+            parser.error("the custom Telegram auth store requires --workers 1")
         print(f"Starting API server on {args.host}:{args.port}", file=sys.stderr)
         uvicorn.run(
             "torrent_search.api_server:app",

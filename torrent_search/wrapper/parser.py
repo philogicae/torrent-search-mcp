@@ -9,19 +9,29 @@ identically. Parsers are referenced from the ``WEBSITES`` registry in
 import asyncio
 import html
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
+from math import isfinite
 from re import DOTALL, sub
 from time import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx2
 
-from .models import Torrent, is_magnet_link
+from .models import (
+    Torrent,
+    is_magnet_link,
+    magnet_info_hash,
+    normalize_info_hash,
+    valid_tracker_url,
+)
+
+logger = logging.getLogger("Torrent Search")
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -35,6 +45,9 @@ UA = (
 )
 TIMEOUT = httpx2.Timeout(20)
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_REDIRECTS = 5
+MAX_MAGNET_LENGTH = 4096
+TRACKER_TIMEOUT = 5.0
 
 # Public trackers appended to magnets built from a bare info hash.
 TRACKERS = [
@@ -75,17 +88,14 @@ def _merge_trackers(remote_text: str) -> list[str]:
         for line in remote_text.splitlines()
         if line.strip()
         and not line.strip().startswith("#")
-        and re.match(r"^(?:udp|https?)://", line.strip(), re.IGNORECASE)
+        and valid_tracker_url(line.strip())
     ]
     return list(dict.fromkeys(TRACKERS + remote))[:MAX_TRACKERS]
 
 
-_INFO_HASH = re.compile(r"(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})\Z")
-
-
 def is_info_hash(value: Any) -> bool:
     """True for a 40-hex or 32-base32 BitTorrent v1 info hash."""
-    return isinstance(value, str) and _INFO_HASH.fullmatch(value) is not None
+    return normalize_info_hash(value) is not None
 
 
 async def ensure_trackers() -> None:
@@ -97,8 +107,11 @@ async def ensure_trackers() -> None:
     if _trackers_loaded:
         return
     _trackers_loaded = True
-    with suppress(Exception):
-        _trackers = _merge_trackers(await _get_text(TRACKERS_BEST_URL))
+    try:
+        remote = await asyncio.wait_for(_get_text(TRACKERS_BEST_URL), TRACKER_TIMEOUT)
+        _trackers = _merge_trackers(remote)
+    except Exception as e:  # noqa: BLE001 - static trackers remain available
+        logger.warning("Tracker list refresh failed: %s", type(e).__name__)
 
 
 def build_magnet(info_hash: str, name: str) -> str:
@@ -109,17 +122,24 @@ def build_magnet(info_hash: str, name: str) -> str:
     """
     if not is_info_hash(info_hash):
         return ""
-    trackers = "".join(f"&tr={quote(tracker, safe='')}" for tracker in _trackers)
-    return f"magnet:?xt=urn:btih:{info_hash}&dn={quote(name, safe='')}{trackers}"
+    magnet = f"magnet:?xt=urn:btih:{info_hash}&dn={quote(name, safe='')}"
+    for tracker in _trackers:
+        parameter = f"&tr={quote(tracker, safe='')}"
+        if len(magnet) + len(parameter) > MAX_MAGNET_LENGTH:
+            break
+        magnet += parameter
+    return magnet
 
 
 def human_size(num_bytes: Any) -> str:
     """Format a byte count as a human-readable string."""
+    if isinstance(num_bytes, bool):
+        return "N/A"
     try:
         value = float(num_bytes or 0)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return "N/A"
-    if value <= 0:
+    if not isfinite(value) or value <= 0:
         return "N/A"
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
         if value < 1024 or unit == "TiB":
@@ -128,45 +148,51 @@ def human_size(num_bytes: Any) -> str:
     return "N/A"  # pragma: no cover - the TiB branch always returns
 
 
-def fmt_date(value: Any) -> str:
-    """Format a unix timestamp, ISO-8601 or RFC-822 date.
+def _utc_iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
-    Returns the full UTC datetime when the source includes time information,
-    otherwise preserves the YYYY-MM-DD date string for date-only sources.
-    """
+
+def _fmt_timestamp(value: Any) -> str:
+    try:
+        timestamp = int(value)
+    except (OverflowError, ValueError):
+        return "N/A"
+    if not timestamp:
+        return "N/A"
+    if abs(timestamp) > 100_000_000_000:
+        timestamp //= 1000
+    try:
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return "N/A"
+
+
+def _fmt_date_text(value: str) -> str:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            return "N/A"
+        return value
+    try:
+        return _utc_iso(datetime.fromisoformat(value.replace("Z", "+00:00")))
+    except ValueError:
+        try:
+            return _utc_iso(parsedate_to_datetime(value))
+        except (TypeError, ValueError, IndexError):
+            return "N/A"
+
+
+def fmt_date(value: Any) -> str:
+    """Format a unix timestamp, ISO-8601 or RFC-822 date."""
     if isinstance(value, bool):
         return "N/A"
     if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
-        try:
-            ts = int(value)
-        except (OverflowError, ValueError):
-            return "N/A"
-        if not ts:
-            return "N/A"
-        try:
-            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
-        except (OverflowError, OSError, ValueError):
-            # Sources occasionally send milliseconds instead of seconds.
-            return "N/A"
+        return _fmt_timestamp(value)
     if isinstance(value, str) and value:
-        # Date-only strings come from sources that do not provide a time of day
-        # (e.g. 1337x detail pages). Keep them as-is so the UI does not invent one.
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-            return value
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            # fromisoformat accepts bare dates, but those are handled above.
-            return parsed.isoformat()
-        except ValueError:
-            try:
-                parsed = parsedate_to_datetime(value)
-                # email.utils may return a naive datetime for -0000 offsets;
-                # treat those as UTC since they came from RSS feeds that use it.
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.isoformat()
-            except (TypeError, ValueError, IndexError):
-                return "N/A"
+        return _fmt_date_text(value)
     return "N/A"
 
 
@@ -187,7 +213,7 @@ def _row(
         _csv_text(size) or "N/A",
         str(_as_int(seeders)),
         str(_as_int(leechers)),
-        _csv_text(downloads) if downloads else "N/A",
+        _csv_text(downloads) if downloads is not None and downloads != "" else "N/A",
         fmt_date(date),
         _csv_url(magnet_link),
         _csv_url(page_url),
@@ -196,12 +222,12 @@ def _row(
 
 def _csv_text(value: Any) -> str:
     """Flatten a scraped value so it cannot break the CSV line protocol."""
-    return " ".join(str(value or "").replace(";", ",").split())
+    return " ".join(str(value if value is not None else "").replace(";", ",").split())
 
 
 def _csv_url(value: Any) -> str:
     """Flatten a URL-like value, percent-encoding semicolons (CSV separator)."""
-    return str(value or "").replace("\r", "").replace("\n", "").replace(";", "%3B")
+    return "".join(str(value or "").splitlines()).replace(";", "%3B")
 
 
 def _query_tokens(query: str) -> list[str]:
@@ -228,8 +254,8 @@ def _as_int(value: Any) -> int:
         return int(value)
     try:
         if isinstance(value, (int, float)):
-            return int(value)
-        return int(str(value or "").replace(",", "").strip())
+            return max(0, int(value))
+        return max(0, int(str(value or "").replace(",", "").strip()))
     except (OverflowError, ValueError):
         return 0
 
@@ -251,20 +277,56 @@ def _get_client() -> httpx2.AsyncClient:
     global _client
     if _client is None:
         _client = httpx2.AsyncClient(
-            timeout=TIMEOUT, headers={"User-Agent": UA}, follow_redirects=True
+            timeout=TIMEOUT, headers={"User-Agent": UA}, follow_redirects=False
         )
     return _client
+
+
+async def _read_response_text(response: httpx2.Response) -> str:
+    """Read a response incrementally and enforce the byte limit."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > MAX_RESPONSE_BYTES:
+            raise ValueError("response is too large")
+        chunks.append(chunk)
+    return b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+
+
+def _next_source_url(current_url: str, location: str) -> str:
+    """Resolve a redirect only within the same HTTP(S) host."""
+    if not location:
+        raise httpx2.HTTPError("redirect without a location")
+    next_url = urljoin(current_url, location)
+    current = urlsplit(current_url)
+    target = urlsplit(next_url)
+    if (
+        target.scheme not in {"http", "https"}
+        or target.hostname != current.hostname
+        or (current.scheme == "https" and target.scheme != "https")
+    ):
+        raise httpx2.HTTPError("unsafe source redirect")
+    return next_url
 
 
 async def _get_text(url: str, params: dict[str, str] | None = None) -> str:
     last_error: httpx2.TransportError | None = None
     for attempt in range(RETRY_ATTEMPTS):
         try:
-            response = await _get_client().get(url, params=params)
-            response.raise_for_status()
-            if len(getattr(response, "content", b"")) > MAX_RESPONSE_BYTES:
-                raise ValueError(f"response from {url} is too large")
-            return response.text
+            current_url = url
+            for _ in range(MAX_REDIRECTS + 1):
+                async with _get_client().stream(
+                    "GET", current_url, params=params
+                ) as response:
+                    if 300 <= response.status_code < 400:
+                        current_url = _next_source_url(
+                            current_url, response.headers.get("location", "")
+                        )
+                        continue
+                    response.raise_for_status()
+                    return await _read_response_text(response)
+            raise httpx2.HTTPError("too many source redirects")
         except httpx2.TransportError as e:
             # Only connection resets are worth an immediate retry; retrying a
             # read timeout would consume the source's 30s budget twice.
@@ -303,7 +365,9 @@ async def _first_host(
     last_error: httpx2.HTTPError | None = None
     preferred = _last_good_host.get(tuple(hosts))
     ordered = (
-        [h for h in (preferred, *hosts) if h in hosts] if preferred else list(hosts)
+        list(dict.fromkeys(h for h in (preferred, *hosts) if h in hosts))
+        if preferred
+        else list(hosts)
     )
     for host in ordered:
         try:
@@ -323,7 +387,23 @@ async def _get_first(
     hosts: list[str], path: str, params: dict[str, str] | None = None
 ) -> str:
     """Fetch a path through a mirror rotation, returning the first answer."""
-    return (await _first_host(hosts, path, params))[1]
+    _, text = await _first_host(hosts, path, params)
+    return text
+
+
+_MAGNET_HREF = re.compile(
+    r"""href\s*=\s*(["'])(magnet:\?[^"']+)\1""",
+    re.IGNORECASE,
+)
+
+
+def _magnet_from_html(value: str) -> str:
+    """Extract a valid magnet href with either quote style."""
+    match = _MAGNET_HREF.search(value)
+    if not match:
+        return ""
+    magnet = html.unescape(match.group(2))
+    return magnet if is_magnet_link(magnet) else ""
 
 
 def _rss_field(item: str, name: str) -> str:
@@ -518,7 +598,71 @@ async def _x1337_detail(base: str, path: str) -> tuple[str, str] | None:
     )
     if not magnet_match:
         return None
-    return html.unescape(magnet_match.group(0)), x1337_upload_date(detail_html)
+    magnet = html.unescape(magnet_match.group(0))
+    if not is_magnet_link(magnet):
+        return None
+    return magnet, x1337_upload_date(detail_html)
+
+
+_X1337Candidate = tuple[str, str, list[str]]
+
+
+async def _x1337_candidates(
+    paths: list[tuple[str, str]], tokens: list[str]
+) -> list[_X1337Candidate]:
+    """Fetch listing pages, filter matching rows and deduplicate by path."""
+    candidates: dict[str, _X1337Candidate] = {}
+    pages = await asyncio.gather(
+        *(_x1337_fetch(path) for path, _ in paths), return_exceptions=True
+    )
+    errors = [page for page in pages if isinstance(page, BaseException)]
+    if errors and len(errors) == len(pages):
+        raise errors[0]
+    for (_, category), page in zip(paths, pages):
+        if isinstance(page, BaseException):
+            continue
+        base, list_html = page
+        source_rows = x1337_rows(list_html)
+        if tokens:
+            source_rows = [
+                row for row in source_rows if all(t in row[0].lower() for t in tokens)
+            ]
+        for row in source_rows:
+            # The same torrent can show up on more than one category/page.
+            candidates.setdefault(row[1], (base, category, row))
+    return sorted(
+        candidates.values(),
+        key=lambda candidate: int(candidate[2][3]) + int(candidate[2][4]),
+        reverse=True,
+    )
+
+
+async def _x1337_format_details(candidates: list[_X1337Candidate]) -> str:
+    """Fetch bounded detail pages and format the successful candidates."""
+    details = await asyncio.gather(
+        *(_x1337_detail(base, row[1]) for base, _, row in candidates),
+        return_exceptions=True,
+    )
+    results: list[list[str]] = []
+    for (base, category, row), detail in zip(candidates, details):
+        if isinstance(detail, BaseException) or detail is None:
+            continue
+        name, path, size, seeds, leeches = row
+        magnet, date = detail
+        results.append(
+            _row(
+                name,
+                category,
+                size,
+                seeds,
+                leeches,
+                None,
+                date,
+                magnet,
+                page_url=f"{base}{path}",
+            )
+        )
+    return _format(results)
 
 
 async def x1337_parse(query: str, max_items: int | None = None) -> str:
@@ -534,53 +678,11 @@ async def x1337_parse(query: str, max_items: int | None = None) -> str:
         paths = X1337_POPULAR
 
     tokens = [t for t in q.lower().split() if t not in X1337_STOP_WORDS] if q else []
-    candidates: dict[str, tuple[str, str, list[str]]] = {}
-    pages = await asyncio.gather(
-        *(_x1337_fetch(path) for path, _ in paths), return_exceptions=True
-    )
-    for (_, category), page in zip(paths, pages):
-        if isinstance(page, BaseException):
-            continue
-        base, list_html = page
-        source_rows = x1337_rows(list_html)
-        if tokens:
-            source_rows = [
-                row for row in source_rows if all(t in row[0].lower() for t in tokens)
-            ]
-        for row in source_rows:
-            # The same torrent can show up on more than one category/page.
-            candidates.setdefault(row[1], (base, category, row))
-    ordered = sorted(
-        candidates.values(), key=lambda candidate: int(candidate[2][3]), reverse=True
-    )
+    ordered = await _x1337_candidates(paths, tokens)
     limit = (
         X1337_MAX_DETAILS if max_items is None else min(max_items, X1337_MAX_DETAILS)
     )
-    ordered = ordered[:limit]
-    details = await asyncio.gather(
-        *(_x1337_detail(base, row[1]) for base, _, row in ordered),
-        return_exceptions=True,
-    )
-    results: list[list[str]] = []
-    for (base, category, row), detail in zip(ordered, details):
-        if isinstance(detail, BaseException) or detail is None:
-            continue
-        name, _path, size, seeds, leeches = row
-        magnet, date = detail
-        results.append(
-            _row(
-                name,
-                category,
-                size,
-                seeds,
-                leeches,
-                None,
-                date,
-                magnet,
-                page_url=f"{base}{_path}",
-            )
-        )
-    return _format(results)
+    return await _x1337_format_details(ordered[:limit])
 
 
 # ---------------------------------------------------------------------------
@@ -636,16 +738,12 @@ def apibay_rows(items: list[dict[str, Any]]) -> list[list[str]]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        info_hash = (item.get("info_hash") or "").lower()
+        info_hash = normalize_info_hash(item.get("info_hash"))
         # The search API sends ids/categories as strings, the precompiled
         # top100 files as ints; accept both.
-        if (
-            not is_info_hash(info_hash)
-            or info_hash == "0" * 40
-            or str(item.get("id")) == "0"
-        ):
+        if info_hash is None or str(item.get("id")) == "0":
             continue
-        name = item.get("name") or "Unknown"
+        name = str(item.get("name") or "Unknown")
         category_id = item.get("category")
         category = (
             APIBAY_CATEGORIES.get(int(category_id), "Other")
@@ -663,7 +761,8 @@ def apibay_rows(items: list[dict[str, Any]]) -> list[list[str]]:
                 item.get("added"),
                 build_magnet(info_hash, name),
                 page_url=(
-                    f"https://thepiratebay.org/description.php?id={item['id']}"
+                    "https://thepiratebay.org/description.php?id="
+                    f"{quote(str(item['id']), safe='')}"
                     if item.get("id")
                     else None
                 ),
@@ -685,6 +784,9 @@ async def apibay_parse(query: str) -> str:
             ),
             return_exceptions=True,
         )
+        errors = [page for page in pages if isinstance(page, BaseException)]
+        if errors and len(errors) == len(pages):
+            raise errors[0]
         items = [
             item
             for page in pages
@@ -700,15 +802,22 @@ async def apibay_parse(query: str) -> str:
 # ---------------------------------------------------------------------------
 def eztv_rows(data: dict[str, Any]) -> list[list[str]]:
     rows: list[list[str]] = []
-    for torrent in data.get("torrents") or []:
+    torrents = data.get("torrents")
+    if not isinstance(torrents, list):
+        return rows
+    for torrent in torrents:
         if not isinstance(torrent, dict):
             continue
-        info_hash = (torrent.get("hash") or "").lower()
-        if not is_info_hash(info_hash):
+        info_hash = normalize_info_hash(torrent.get("hash"))
+        if info_hash is None:
             continue
-        name = torrent.get("filename") or torrent.get("title") or info_hash
+        name = str(torrent.get("filename") or torrent.get("title") or info_hash)
         provided = torrent.get("magnet_url")
-        magnet = provided if is_magnet_link(provided) else build_magnet(info_hash, name)
+        magnet = (
+            provided
+            if magnet_info_hash(provided) == info_hash
+            else build_magnet(info_hash, name)
+        )
         rows.append(
             _row(
                 name,
@@ -741,6 +850,9 @@ async def eztv_parse(query: str) -> str:
         ),
         return_exceptions=True,
     )
+    errors = [page for page in pages if isinstance(page, BaseException)]
+    if errors and len(errors) == len(pages):
+        raise errors[0]
     rows: list[list[str]] = []
     seen: set[str] = set()
     for page in pages:
@@ -761,15 +873,12 @@ async def eztv_parse(query: str) -> str:
 # ---------------------------------------------------------------------------
 def fitgirl_rows(xml: str) -> list[list[str]]:
     rows: list[list[str]] = []
-    for item in xml.split("<item>")[1:]:
-        magnet_match = re.search(
-            r'href="(magnet:\?xt=urn:btih:[^"]+)"', item, re.IGNORECASE
-        )
-        if not magnet_match:
+    for item in re.split(r"<item(?:\s[^>]*)?>", xml, flags=re.IGNORECASE)[1:]:
+        magnet = _magnet_from_html(item)
+        if not magnet:
             continue
-        magnet = html.unescape(magnet_match.group(1))
         name = html.unescape(_rss_field(item, "title")) or "Unknown"
-        page_url = _rss_field(item, "link") or None
+        page_url = html.unescape(_rss_field(item, "link")) or None
         rows.append(
             _row(
                 name,
@@ -791,9 +900,13 @@ async def fitgirl_parse(query: str) -> str:
     q = query.strip()
     if q:
         url = f"{base}/?s={quote(q, safe='')}&feed=rss2"
+        try:
+            xml = await _get_text(url)
+        except httpx2.HTTPError:
+            xml = await _get_text(f"{base}/feed/")
     else:
-        url = f"{base}/feed/"
-    rows = fitgirl_rows(await _get_text(url))
+        xml = await _get_text(f"{base}/feed/")
+    rows = fitgirl_rows(xml)
     # WordPress search matches post bodies too, so it returns loosely related
     # games; keep only titles that actually contain the query tokens.
     if q:
@@ -806,7 +919,7 @@ async def fitgirl_parse(query: str) -> str:
 # ---------------------------------------------------------------------------
 def nyaa_rss_rows(xml: str) -> list[list[str]]:
     rows: list[list[str]] = []
-    for item in xml.split("<item>")[1:]:
+    for item in re.split(r"<item(?:\s[^>]*)?>", xml, flags=re.IGNORECASE)[1:]:
         info_hash = _rss_field(item, "nyaa:infoHash").lower()
         name = html.unescape(_rss_field(item, "title"))
         if not is_info_hash(info_hash) or not name:
@@ -821,16 +934,22 @@ def nyaa_rss_rows(xml: str) -> list[list[str]]:
                 _rss_field(item, "nyaa:downloads"),
                 _rss_field(item, "pubDate"),
                 build_magnet(info_hash, name),
-                page_url=_rss_field(item, "guid") or None,
+                page_url=html.unescape(_rss_field(item, "guid")) or None,
             )
         )
     return rows
 
 
 async def nyaa_parse(query: str) -> str:
-    xml = await _get_text(
-        "https://nyaa.si/", {"page": "rss", "q": query, "c": "0_0", "f": "0"}
-    )
+    try:
+        xml = await _get_text(
+            "https://nyaa.si/", {"page": "rss", "q": query, "c": "0_0", "f": "0"}
+        )
+    except httpx2.HTTPError:
+        html_text = await _get_text(
+            "https://nyaa.si/", {"q": query, "s": "seeders", "o": "desc"}
+        )
+        return _format(nyaa_html_rows(html_text))
     return _format(nyaa_rss_rows(xml))
 
 
@@ -842,14 +961,30 @@ def nyaa_html_rows(html_text: str) -> list[list[str]]:
     """Parse the HTML browse table (the RSS feed ignores sort params)."""
     rows: list[list[str]] = []
     for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, DOTALL):
-        name_match = re.search(r'<a href="(/view/\d+)" title="([^"]+)"', tr)
-        magnet_match = re.search(r'href="(magnet:\?xt=urn:btih:[^"]+)"', tr)
-        if not name_match or not magnet_match:
+        name_match = re.search(
+            r"""<a\b[^>]*href=["'](/view/\d+)["'][^>]*title=["']([^"']+)["'][^>]*>""",
+            tr,
+            re.IGNORECASE,
+        )
+        magnet = _magnet_from_html(tr)
+        if not name_match or not magnet:
             continue
-        cells = re.findall(r'<td class="text-center"[^>]*>(.*?)</td>', tr, DOTALL)
-        ts_match = re.search(r'data-timestamp="(\d+)"', tr)
-        category_title = re.search(r'<a href="/\?c=[^"]+"[^>]*title="([^"]+)"', tr)
-        category_text = re.search(r'<a href="/\?c=[^"]+"[^>]*>(.*?)</a>', tr, DOTALL)
+        cells = re.findall(
+            r"""<td\s+class=["']text-center["'][^>]*>(.*?)</td>""",
+            tr,
+            DOTALL | re.IGNORECASE,
+        )
+        ts_match = re.search(r"""data-timestamp=["'](\d+)["']""", tr)
+        category_title = re.search(
+            r"""<a\s+href=["']/\?c=[^"']+["'][^>]*title=["']([^"']+)["']""",
+            tr,
+            re.IGNORECASE,
+        )
+        category_text = re.search(
+            r"""<a\s+href=["']/\?c=[^"']+["'][^>]*>(.*?)</a>""",
+            tr,
+            DOTALL | re.IGNORECASE,
+        )
         # Cells: [links, size, date, seeders, leechers, downloads]
         if len(cells) < 6:
             continue
@@ -873,7 +1008,7 @@ def nyaa_html_rows(html_text: str) -> list[list[str]]:
                 (leechers.group(1).replace(",", "") if leechers else 0),
                 (downloads.group(1).replace(",", "") if downloads else None),
                 (int(ts_match.group(1)) if ts_match else None),
-                html.unescape(magnet_match.group(1)),
+                magnet,
                 page_url=f"https://nyaa.si{name_match.group(1)}",
             )
         )
@@ -895,9 +1030,11 @@ RES_PREFERENCE = ["1080", "720", "480"]
 def _pick_download(downloads: list[dict[str, Any]]) -> dict[str, Any] | None:
     for resolution in RES_PREFERENCE:
         for download in downloads:
-            if download.get("res") == resolution and download.get("magnet"):
+            if download.get("res") == resolution and is_magnet_link(
+                download.get("magnet")
+            ):
                 return download
-    return next((d for d in downloads if d.get("magnet")), None)
+    return next((d for d in downloads if is_magnet_link(d.get("magnet"))), None)
 
 
 def subsplease_rows(data: dict[str, Any]) -> list[list[str]]:
@@ -905,21 +1042,24 @@ def subsplease_rows(data: dict[str, Any]) -> list[list[str]]:
     for entry in data.values():
         if not isinstance(entry, dict):
             continue
-        download = _pick_download(
-            [d for d in entry.get("downloads") or [] if isinstance(d, dict)]
-        )
+        downloads = entry.get("downloads")
+        if not isinstance(downloads, list):
+            continue
+        download = _pick_download([d for d in downloads if isinstance(d, dict)])
         if not download:
             continue
         magnet = download["magnet"]
-        if not isinstance(magnet, str):
-            continue
         show = entry.get("show") or "Unknown"
         episode = f" - {entry['episode']}" if entry.get("episode") else ""
         name = f"{show}{episode} [{download.get('res') or '?'}p]"
         size_match = re.search(r"[?&]xl=(\d+)", magnet)
         size = human_size(int(size_match.group(1))) if size_match else "N/A"
         page = entry.get("page")
-        page_url = f"https://subsplease.org/shows/{page}/" if page else None
+        page_url = (
+            f"https://subsplease.org/shows/{quote(str(page), safe='')}/"
+            if page
+            else None
+        )
         rows.append(
             _row(
                 name,
@@ -987,13 +1127,13 @@ def uindex_rows(html_text: str) -> list[list[str]]:
     for tr in re.findall(
         r'<tr[^>]*>\s*<td class="top-col-rank".*?</tr>', html_text, DOTALL
     ):
-        magnet_match = re.search(r'href="(magnet:\?xt=urn:btih:[^"]+)"', tr)
+        magnet = _magnet_from_html(tr)
         name_match = re.search(
-            r'href="(/details\.php\?id=\d+)"[^>]*class="sr-torrent-link"[^>]*>(.*?)</a>',
+            r"""href=["'](/details\.php\?id=\d+)["'][^>]*class=["'][^"']*sr-torrent-link[^"']*["'][^>]*>(.*?)</a>""",
             tr,
-            DOTALL,
+            DOTALL | re.IGNORECASE,
         )
-        if not magnet_match or not name_match:
+        if not magnet or not name_match:
             continue
         cat_match = re.search(r"sr-cat-badge[^>]*>(?:<svg.*?</svg>)?\s*([^<]+)</a>", tr)
         size_match = re.search(r'class="sr-col-size">([^<]+)<', tr)
@@ -1009,13 +1149,13 @@ def uindex_rows(html_text: str) -> list[list[str]]:
                         sub(r"<span[^>]*>.*?</span>", "", name_match.group(2)),
                     )
                 ).strip(),
-                (cat_match.group(1).strip() if cat_match else "N/A"),
+                (html.unescape(cat_match.group(1)).strip() if cat_match else "N/A"),
                 (size_match.group(1) if size_match else "N/A"),
                 (seeds_match.group(1).replace(",", "") if seeds_match else "0"),
                 (leech_match.group(1).replace(",", "") if leech_match else "0"),
                 None,
                 (_uindex_date(date_match.group(1)) if date_match else "N/A"),
-                html.unescape(magnet_match.group(1)),
+                magnet,
                 page_url=f"https://uindex.org{name_match.group(1)}",
             )
         )
@@ -1045,15 +1185,21 @@ def yts_rows(data: dict[str, Any]) -> list[list[str]]:
     movies = data.get("data")
     if not isinstance(movies, dict):
         return rows
-    for movie in movies.get("movies") or []:
+    movie_items = movies.get("movies")
+    if not isinstance(movie_items, list):
+        return rows
+    for movie in movie_items:
         if not isinstance(movie, dict):
             continue
-        title = movie.get("title_long") or movie.get("title") or "Unknown"
-        for torrent in movie.get("torrents") or []:
+        title = str(movie.get("title_long") or movie.get("title") or "Unknown")
+        torrents = movie.get("torrents")
+        if not isinstance(torrents, list):
+            continue
+        for torrent in torrents:
             if not isinstance(torrent, dict):
                 continue
-            info_hash = (torrent.get("hash") or "").lower()
-            if not is_info_hash(info_hash):
+            info_hash = normalize_info_hash(torrent.get("hash"))
+            if info_hash is None:
                 continue
             tag = " ".join(
                 x for x in (torrent.get("quality"), torrent.get("type")) if x
@@ -1093,6 +1239,9 @@ async def yts_parse(query: str, *, sort_by: str = "") -> str:
         *(fetch_page(page) for page in range(1, page_count + 1)),
         return_exceptions=True,
     )
+    errors = [page for page in pages if isinstance(page, BaseException)]
+    if errors and len(errors) == len(pages):
+        raise errors[0]
     movies: list[Any] = []
     for data in pages:
         if isinstance(data, dict):

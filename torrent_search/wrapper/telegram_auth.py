@@ -5,8 +5,8 @@ user pastes it into their MCP agent together with their Telegram chat id;
 the agent calls the register endpoint (gated by
 ``TORRENT_SEARCH_API_KEY``) or the ``authorize_webapp`` tool.
 Once approved, the browser claims the challenge and receives a long-lived
-random session token, kept in localStorage and sent as a Bearer header.
-The server persists only SHA-256 token hashes (``authorized_tokens.json``,
+random session token in an HttpOnly cookie. The server persists only SHA-256
+token hashes (``authorized_tokens.json``,
 created on startup if missing). Each token maps to one chat id and multiple
 sessions per chat id (one per browser) coexist; logout revokes a single
 session.
@@ -20,7 +20,9 @@ import secrets
 import string
 import tempfile
 import time
+from math import isfinite
 from pathlib import Path
+from typing import Any, TypeGuard
 
 logger = logging.getLogger("Torrent Search")
 
@@ -37,6 +39,39 @@ _CODE_LENGTH = 16
 def hash_token(token: str) -> str:
     """SHA-256 of a session token; only hashes ever touch disk."""
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _valid_token_hash(value: Any) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in string.hexdigits for character in value)
+    )
+
+
+def _valid_chat_id(value: Any) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and len(value) <= 128
+        and all(ord(character) >= 32 for character in value)
+    )
+
+
+def _parse_session_entry(entry: Any) -> tuple[str, dict[str, float | str]] | None:
+    if not isinstance(entry, dict):
+        return None
+    token_hash = entry.get("token_hash")
+    chat_id = entry.get("chat_id")
+    if not _valid_token_hash(token_hash) or not _valid_chat_id(chat_id):
+        return None
+    try:
+        created = float(entry.get("created", 0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isfinite(created) or created < 0:
+        return None
+    return token_hash, {"chat_id": chat_id, "created": created}
 
 
 class TelegramAuthStore:
@@ -91,16 +126,14 @@ class TelegramAuthStore:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             sessions = data["sessions"] if isinstance(data, dict) else []
-            self._sessions = {
-                entry["token_hash"]: {
-                    "chat_id": entry["chat_id"],
-                    "created": entry.get("created", 0),
-                }
-                for entry in sessions
-                if isinstance(entry, dict)
-                and "chat_id" in entry
-                and "token_hash" in entry
-            }
+            loaded: dict[str, dict[str, float | str]] = {}
+            if isinstance(sessions, list):
+                for entry in sessions:
+                    parsed = _parse_session_entry(entry)
+                    if parsed is not None:
+                        token_hash, session = parsed
+                        loaded[token_hash] = session
+            self._sessions = loaded
             self._fingerprint = fingerprint
         except FileNotFoundError:
             self._sessions, self._fingerprint = {}, fingerprint
@@ -176,8 +209,15 @@ class TelegramAuthStore:
 
     def chat_id_for_token(self, token: str) -> str | None:
         self._reload_if_changed()
-        entry = self._sessions.get(hash_token(token))
-        return str(entry["chat_id"]) if entry else None
+        token_hash = hash_token(token)
+        entry = self._sessions.get(token_hash)
+        if not entry:
+            return None
+        if float(entry["created"]) + SESSION_TTL_SECONDS <= time.time():
+            del self._sessions[token_hash]
+            self.save()
+            return None
+        return str(entry["chat_id"])
 
     def remove_token(self, token: str) -> bool:
         """Revoke the session matching ``token``; True when one was removed."""
@@ -190,6 +230,10 @@ class TelegramAuthStore:
     def __len__(self) -> int:
         self._reload_if_changed()
         return len(self._sessions)
+
+
+class ChallengeCapacityError(RuntimeError):
+    """Raised when no pending pairing slot is available."""
 
 
 class ChallengeManager:
@@ -239,11 +283,8 @@ class ChallengeManager:
         parameters without any URL-encoding ambiguity.
         """
         self._sweep()
-        if self.max_pending > 0:
-            while len(self._pending) >= self.max_pending:
-                oldest = min(self._pending.items(), key=lambda item: item[1])[0]
-                del self._pending[oldest]
-                logger.info("Challenge capacity reached; evicted oldest pending code.")
+        if self.max_pending > 0 and len(self._pending) >= self.max_pending:
+            raise ChallengeCapacityError("pairing challenge capacity reached")
         code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
         self._pending[code] = time.monotonic() + self.ttl
         return code, self.ttl
@@ -314,6 +355,7 @@ def new_session_token() -> str:
 
 __all__: list[str] = [
     "SESSION_TTL_SECONDS",
+    "ChallengeCapacityError",
     "ChallengeManager",
     "RateLimiter",
     "TelegramAuthStore",

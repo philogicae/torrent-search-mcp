@@ -57,7 +57,7 @@ def test_store_multiple_sessions_per_chat(tmp_path: Any) -> None:
 def test_store_caps_sessions_per_chat(tmp_path: Any, monkeypatch: Any) -> None:
     store = ta.TelegramAuthStore(tmp_path / "authorized_tokens.json")
     monkeypatch.setattr(ta, "MAX_SESSIONS_PER_CHAT", 2)
-    ticks = iter([1_000.0, 1_001.0, 1_002.0])
+    ticks = iter([1_000.0, 1_001.0, 1_002.0, 1_002.0, 1_002.0])
     monkeypatch.setattr(ta.time, "time", lambda: next(ticks))
     for i in range(3):
         store.add_session("12345", f"token-{i}")
@@ -70,7 +70,7 @@ def test_store_caps_sessions_per_chat(tmp_path: Any, monkeypatch: Any) -> None:
 def test_store_caps_total_sessions(tmp_path: Any, monkeypatch: Any) -> None:
     store = ta.TelegramAuthStore(tmp_path / "authorized_tokens.json")
     monkeypatch.setattr(ta, "MAX_SESSIONS", 2)
-    ticks = iter([1_000.0, 1_001.0, 1_002.0])
+    ticks = iter([1_000.0, 1_001.0, 1_002.0, 1_002.0, 1_002.0])
     monkeypatch.setattr(ta.time, "time", lambda: next(ticks))
     for i in range(3):
         store.add_session(f"chat-{i}", f"token-{i}")
@@ -141,6 +141,52 @@ def test_store_purges_expired_sessions_at_startup(tmp_path: Any) -> None:
     store = ta.TelegramAuthStore(path)
     assert store.chat_id_for_token("old") is None  # purged at startup
     assert store.chat_id_for_token("fresh") == "2"
+
+
+def test_store_ignores_malformed_created_values(tmp_path: Any) -> None:
+    path = tmp_path / "authorized_tokens.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessions": [
+                    "junk",
+                    {"chat_id": "1", "token_hash": "short", "created": 1},
+                    {
+                        "chat_id": "1",
+                        "token_hash": ta.hash_token("bad"),
+                        "created": "oops",
+                    },
+                    {
+                        "chat_id": "1",
+                        "token_hash": ta.hash_token("nan"),
+                        "created": float("nan"),
+                    },
+                    {
+                        "chat_id": "1",
+                        "token_hash": ta.hash_token("negative"),
+                        "created": -1,
+                    },
+                    {
+                        "chat_id": "2",
+                        "token_hash": ta.hash_token("fresh"),
+                        "created": time.time(),
+                    },
+                ],
+            }
+        )
+    )
+    store = ta.TelegramAuthStore(path)
+    assert len(store) == 1
+    assert store.chat_id_for_token("fresh") == "2"
+
+
+def test_store_expires_sessions_on_lookup(tmp_path: Any, monkeypatch: Any) -> None:
+    store = ta.TelegramAuthStore(tmp_path / "authorized_tokens.json")
+    store.add_session("1", "token")
+    expired = time.time() + ta.SESSION_TTL_SECONDS + 1
+    monkeypatch.setattr(ta.time, "time", lambda: expired)
+    assert store.chat_id_for_token("token") is None
 
 
 def test_store_remove_token_revokes(tmp_path: Any) -> None:
@@ -215,13 +261,15 @@ def test_challenge_ttl_expiry(monkeypatch: Any) -> None:
     assert not challenges.approve(code, "1")
 
 
-def test_challenge_capacity_eviction() -> None:
+def test_challenge_capacity_rejects_without_eviction() -> None:
     challenges = ta.ChallengeManager(ttl=900, max_pending=2)
-    challenges.create()
-    challenges.create()
-    code3, _ = challenges.create()  # evicts the oldest pending
+    first, _ = challenges.create()
+    second, _ = challenges.create()
+    with pytest.raises(ta.ChallengeCapacityError):
+        challenges.create()
     assert len(challenges) == 2
-    assert challenges.poll(code3) == "pending"
+    assert challenges.poll(first) == "pending"
+    assert challenges.poll(second) == "pending"
 
 
 def test_rate_limiter_window() -> None:
@@ -293,13 +341,13 @@ def test_full_pairing_flow(client: TestClient, auth_env: Any) -> None:
     )
     assert ok.status_code == 200
 
-    # Poll delivers the one-time session token and sets the HttpOnly cookie.
+    # Poll approves the session and sets only an HttpOnly cookie.
     poll_response = client.get("/telegram/auth/poll", params={"code": code})
     approved = poll_response.json()
-    assert approved["status"] == "approved"
-    token = approved["token"]
-    assert token
+    assert approved == {"status": "approved"}
     set_cookie = poll_response.headers["set-cookie"]
+    token = set_cookie.split(f"{api_server.SESSION_COOKIE}=", 1)[1].split(";", 1)[0]
+    assert token
     assert f"{api_server.SESSION_COOKIE}={token}" in set_cookie
     assert "HttpOnly" in set_cookie
     assert "SameSite=lax" in set_cookie
@@ -398,9 +446,14 @@ def test_pairing_survives_via_persisted_store(
         params={"code": challenge["code"], "chat_id": "42"},
         headers={"Authorization": "Bearer reg-secret-123"},
     )
-    token = client.get(
+    poll_response = client.get(
         "/telegram/auth/poll", params={"code": challenge["code"]}
-    ).json()["token"]
+    )
+    token = (
+        poll_response.headers["set-cookie"]
+        .split(f"{api_server.SESSION_COOKIE}=", 1)[1]
+        .split(";", 1)[0]
+    )
     # A fresh store over the same file (simulated restart) still knows us.
     assert ta.TelegramAuthStore(auth_env.path).chat_id_for_token(token) == "42"
 
@@ -466,8 +519,8 @@ def test_torrent_endpoints_gated_by_session_or_api_key(
 ) -> None:
     async def fake_search(
         query: str, max_items: int | None = 20, per_source: int | None = None
-    ) -> list[Any]:
-        return []
+    ) -> tuple[list[Any], tuple[Any, ...]]:
+        return [], ()
 
     async def fake_popular(
         per_source: int | None = 20, refresh: bool = False
@@ -477,7 +530,9 @@ def test_torrent_endpoints_gated_by_session_or_api_key(
     async def fake_get(torrent_id: str) -> str | None:
         return None
 
-    monkeypatch.setattr(api_server.api_client, "search_torrents", fake_search)
+    monkeypatch.setattr(
+        api_server.api_client, "search_torrents_with_outcomes", fake_search
+    )
     monkeypatch.setattr(api_server.api_client, "popular_torrents", fake_popular)
     monkeypatch.setattr(api_server.api_client, "get_torrent", fake_get)
 
@@ -506,14 +561,26 @@ def test_torrent_endpoints_gated_by_session_or_api_key(
     )
 
 
-def test_poll_approved_without_token_reads_expired(
+def test_poll_approved_without_consumable_approval_reads_expired(
     client: TestClient, auth_env: Any, monkeypatch: Any
 ) -> None:
-    """A consumed/expired approval must never answer approved without a token."""
+    """A consumed or expired approval must never report approved."""
     monkeypatch.setattr(api_server._CHALLENGES, "poll", lambda _code: "approved")
     monkeypatch.setattr(api_server._CHALLENGES, "consume", lambda _code: None)
     response = client.get("/telegram/auth/poll", params={"code": "x"})
     assert response.json() == {"status": "expired"}
+
+
+def test_challenge_capacity_returns_429_without_eviction(
+    client: TestClient, auth_env: Any, monkeypatch: Any
+) -> None:
+    challenges = ta.ChallengeManager(max_pending=1)
+    monkeypatch.setattr(api_server, "_CHALLENGES", challenges)
+    first = client.post("/telegram/auth/challenge").json()["code"]
+    assert client.post("/telegram/auth/challenge").status_code == 429
+    assert client.get("/telegram/auth/poll", params={"code": first}).json() == {
+        "status": "pending"
+    }
 
 
 def test_challenge_rate_limited(

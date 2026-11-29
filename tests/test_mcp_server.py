@@ -36,8 +36,10 @@ def mcp_client() -> Client[Any]:
 
 
 async def _fake_search(torrents: list[Torrent]) -> Any:
-    async def fake(query: str, max_items: int = 10) -> list[Torrent]:
-        return torrents
+    async def fake(
+        query: str, max_items: int = 10, per_source: int | None = None
+    ) -> tuple[list[Torrent], tuple[Any, ...]]:
+        return torrents, ()
 
     return fake
 
@@ -47,6 +49,26 @@ async def _fake_popular(torrents: list[Torrent]) -> Any:
         return torrents
 
     return fake
+
+
+@pytest.mark.asyncio
+async def test_mcp_bearer_verifier() -> None:
+    token = "x" * 32
+    verifier = mcp_server._BearerTokenVerifier(token)
+    access = await verifier.verify_token(token)
+    assert access is not None
+    assert access.client_id == "torrent-search-mcp"
+    assert await verifier.verify_token("wrong") is None
+
+
+def test_mcp_auth_builds_verifier_for_strong_token(monkeypatch: Any) -> None:
+    monkeypatch.setattr(mcp_server, "MCP_TOKEN", "x" * 32)
+    assert isinstance(mcp_server._mcp_auth(), mcp_server._BearerTokenVerifier)
+
+
+def test_mcp_auth_defers_length_validation_to_entrypoint(monkeypatch: Any) -> None:
+    monkeypatch.setattr(mcp_server, "MCP_TOKEN", "short")
+    assert isinstance(mcp_server._mcp_auth(), mcp_server._BearerTokenVerifier)
 
 
 @pytest.mark.asyncio
@@ -62,7 +84,9 @@ async def test_search_torrents_with_links(
 ) -> None:
     torrent = _torrent()
     monkeypatch.setattr(
-        mcp_server.torrent_search_api, "search_torrents", await _fake_search([torrent])
+        mcp_server.torrent_search_api,
+        "search_torrents_with_outcomes",
+        await _fake_search([torrent]),
     )
     monkeypatch.setattr(mcp_server, "INCLUDE_LINKS", True)
 
@@ -83,7 +107,9 @@ async def test_search_torrents_strips_links(
 ) -> None:
     torrent = _torrent()
     monkeypatch.setattr(
-        mcp_server.torrent_search_api, "search_torrents", await _fake_search([torrent])
+        mcp_server.torrent_search_api,
+        "search_torrents_with_outcomes",
+        await _fake_search([torrent]),
     )
     monkeypatch.setattr(mcp_server, "INCLUDE_LINKS", False)
 
@@ -103,7 +129,9 @@ async def test_search_torrents_no_results(
     monkeypatch: Any, mcp_client: Client[Any]
 ) -> None:
     monkeypatch.setattr(
-        mcp_server.torrent_search_api, "search_torrents", await _fake_search([])
+        mcp_server.torrent_search_api,
+        "search_torrents_with_outcomes",
+        await _fake_search([]),
     )
 
     async with mcp_client as client:
@@ -112,6 +140,59 @@ async def test_search_torrents_no_results(
             {"user_intent": "get the show", "query": "show"},
         )
     assert result.content[0].text == "No torrents found"
+
+
+@pytest.mark.asyncio
+async def test_search_reports_all_sources_unavailable(monkeypatch: Any) -> None:
+    async def fake(
+        query: str, max_items: int | None = 20, per_source: int | None = None
+    ) -> tuple[list[Torrent], tuple[Any, ...]]:
+        return [], (
+            mcp_server.SourceOutcome("nyaa.si", "timeout"),
+            mcp_server.SourceOutcome("yts.mx", "error"),
+        )
+
+    monkeypatch.setattr(
+        mcp_server.torrent_search_api, "search_torrents_with_outcomes", fake
+    )
+    text = await mcp_server.search_torrents("intent", "show")
+    assert "all 2 sources were unavailable" in text
+
+
+@pytest.mark.asyncio
+async def test_search_empty_with_partial_coverage(monkeypatch: Any) -> None:
+    async def fake(
+        query: str, max_items: int | None = 20, per_source: int | None = None
+    ) -> tuple[list[Torrent], tuple[Any, ...]]:
+        return [], (
+            mcp_server.SourceOutcome("nyaa.si", "empty"),
+            mcp_server.SourceOutcome("yts.mx", "timeout"),
+        )
+
+    monkeypatch.setattr(
+        mcp_server.torrent_search_api, "search_torrents_with_outcomes", fake
+    )
+    text = await mcp_server.search_torrents("intent", "show")
+    assert text.startswith("No torrents found. Search coverage: 1/2")
+
+
+@pytest.mark.asyncio
+async def test_search_reports_partial_source_failure(monkeypatch: Any) -> None:
+    async def fake(
+        query: str, max_items: int | None = 20, per_source: int | None = None
+    ) -> tuple[list[Torrent], tuple[Any, ...]]:
+        return [_torrent()], (
+            mcp_server.SourceOutcome("nyaa.si", "ok", 1),
+            mcp_server.SourceOutcome("yts.mx", "timeout"),
+        )
+
+    monkeypatch.setattr(
+        mcp_server.torrent_search_api, "search_torrents_with_outcomes", fake
+    )
+    text = await mcp_server.search_torrents("intent", "show")
+    assert text.startswith("Search coverage: 1/2 sources responded")
+    assert "yts.mx (timeout)" in text
+    assert _fence_tag(text)
 
 
 @pytest.mark.asyncio
@@ -135,7 +216,7 @@ def _fence_tag(text: str) -> str:
 async def test_search_results_fenced_as_untrusted(monkeypatch: Any) -> None:
     monkeypatch.setattr(
         mcp_server.torrent_search_api,
-        "search_torrents",
+        "search_torrents_with_outcomes",
         await _fake_search([_torrent()]),
     )
     text = await mcp_server.search_torrents("get the show", "show s01e01")
@@ -156,7 +237,9 @@ async def test_untrusted_fence_cannot_be_broken_by_filename(monkeypatch: Any) ->
         }
     )
     monkeypatch.setattr(
-        mcp_server.torrent_search_api, "search_torrents", await _fake_search([evil])
+        mcp_server.torrent_search_api,
+        "search_torrents_with_outcomes",
+        await _fake_search([evil]),
     )
     text = await mcp_server.search_torrents("get the show", "show")
     tag = _fence_tag(text)
@@ -284,8 +367,14 @@ async def test_remote_api_mode_proxies_tools(
             return mcp_server.SOURCES
         return [torrent.model_dump()]
 
+    async def fake_search(
+        params: dict[str, str],
+    ) -> tuple[list[Torrent], tuple[Any, ...]]:
+        return [torrent], (mcp_server.SourceOutcome("nyaa.si", "ok", 1),)
+
     monkeypatch.setattr(mcp_server, "_api_get_json", fake_json)
     monkeypatch.setattr(mcp_server, "_api_post_json", fake_json)
+    monkeypatch.setattr(mcp_server, "_fetch_search_torrents", fake_search)
     async with mcp_client as client:
         search = await client.call_tool(
             "search_torrents",
@@ -377,7 +466,15 @@ async def test_remote_api_real_transport(monkeypatch: Any) -> None:
             return httpx2.Response(200, json=[torrent.model_dump()])
         if request.url.path == "/torrent/search":
             assert request.method == "POST", "search must use POST"
-            return httpx2.Response(200, json=[torrent.model_dump()])
+            return httpx2.Response(
+                200,
+                json=[torrent.model_dump()],
+                headers={
+                    "X-Search-Outcomes": json.dumps(
+                        [{"source": "yts.mx", "status": "ok", "rows": 1}]
+                    )
+                },
+            )
         if request.url.path == "/torrent/known":
             return httpx2.Response(200, json="magnet:?xt=urn:btih:decoded")
         return httpx2.Response(500)
@@ -395,6 +492,12 @@ async def test_remote_api_real_transport(monkeypatch: Any) -> None:
     assert (
         await mcp_server._fetch_torrents("/torrent/search", {"query": "x"}, post=True)
     )[0].filename
+    remote_results, remote_outcomes = await mcp_server._fetch_search_torrents(
+        {"query": "x"}
+    )
+    assert remote_results[0].filename == "Show S01E01 1080p"
+    assert remote_outcomes[0].source == "yts.mx"
+    assert remote_outcomes[0].status == "ok"
     assert isinstance(await mcp_server._api_get_json("/sources"), list)
     # get_torrent decodes the JSON string body instead of returning quotes
     assert "\nmagnet:?xt=urn:btih:decoded\n" in await mcp_server.get_torrent("known")
@@ -406,6 +509,43 @@ async def test_remote_api_real_transport(monkeypatch: Any) -> None:
 
     # The shared client is reused across calls
     assert mcp_server._api() is mcp_server._api_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header",
+    [
+        "not-json",
+        json.dumps(
+            [
+                1,
+                {"source": "evil.example", "status": "ok", "rows": 1},
+                {"source": [], "status": "ok", "rows": 1},
+                {"source": "nyaa.si", "status": {}, "rows": 1},
+                {"source": "nyaa.si", "status": "bad", "rows": 1},
+                {"source": "nyaa.si", "status": "ok", "rows": True},
+            ]
+        ),
+    ],
+)
+async def test_remote_search_ignores_invalid_outcome_headers(
+    monkeypatch: Any, header: str
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json=[_torrent().model_dump()],
+            headers={"X-Search-Outcomes": header},
+        )
+
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), base_url="http://test"
+    )
+    monkeypatch.setattr(mcp_server, "_api_client", client)
+    torrents, outcomes = await mcp_server._fetch_search_torrents({"query": "x"})
+    assert len(torrents) == 1
+    assert outcomes == ()
+    await client.aclose()
 
 
 @pytest.mark.asyncio

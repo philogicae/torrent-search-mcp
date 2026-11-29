@@ -1,3 +1,17 @@
+## [4.7.0] - 2026-11-29
+
+### 🚀 Features
+
+- Search quality: canonical hex/base32 info hashes, stable result IDs, tracker merging, bounded magnets, per-source spread, reliable cache-miss resolution and richer parser fallbacks.
+- Agent UX: per-source outcomes in REST headers and MCP summaries, including partial and total source failures.
+- WebApp: explicit loading/empty/error/partial states, retry, preserved backend ranking, progressive Popular lists, keyboard-accessible mobile accordions and local vendor dependencies.
+- Security: optional MCP HTTP/SSE Bearer auth, same-host redirects, stricter Telegram challenge/session handling, no session token in JavaScript or logs, CSP and HSTS.
+- Compatibility: Python 3.10 and 3.14 test suites pass with 100% coverage.
+
+### ⚙️ Miscellaneous Tasks
+
+- Chore: bump 4.6.2→4.7.0 and refresh dependencies.
+
 ## [4.6.2] - 2026-11-06
 
 ### 🚀 Features

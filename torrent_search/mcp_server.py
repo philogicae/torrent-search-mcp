@@ -1,24 +1,55 @@
+import json
 import logging
 import re
+from hashlib import sha256
+from hmac import compare_digest
 from os import getenv
 from secrets import token_hex
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from urllib.parse import quote
 
 import httpx2
 from fastmcp import FastMCP
+from fastmcp.server.auth import AccessToken, TokenVerifier
 from pydantic import Field
 
 from .wrapper import Torrent, TorrentSearchApi
+from .wrapper.api_client import SOURCE_DISPLAY_NAMES
+from .wrapper.scraper import SourceOutcome, SourceStatus
 
 logger = logging.getLogger("Torrent Search")
 
-mcp: FastMCP[Any] = FastMCP("Torrent Search Tools")
+MCP_TOKEN = getenv("TORRENT_SEARCH_MCP_TOKEN", "")
+
+
+class _BearerTokenVerifier(TokenVerifier):
+    """Constant-time verification for one configured MCP bearer token."""
+
+    def __init__(self, token: str) -> None:
+        super().__init__()
+        self._digest = sha256(token.encode()).digest()
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if not compare_digest(sha256(token.encode()).digest(), self._digest):
+            return None
+        return AccessToken(token=token, client_id="torrent-search-mcp", scopes=[])
+
+
+def _mcp_auth() -> TokenVerifier | None:
+    if not MCP_TOKEN:
+        return None
+    return _BearerTokenVerifier(MCP_TOKEN)
+
+
+mcp: FastMCP[Any] = FastMCP(
+    "Torrent Search Tools", auth=_mcp_auth(), mask_error_details=True
+)
 
 torrent_search_api = TorrentSearchApi()
 
 INCLUDE_LINKS = str(getenv("INCLUDE_LINKS")).lower() == "true"
 SOURCES = torrent_search_api.available_sources()
+_OUTCOME_SOURCES = set(SOURCES) | set(SOURCE_DISPLAY_NAMES)
 
 # Remote mode: when TORRENT_SEARCH_API_URL is set (e.g. http://api:8000), the
 # tools proxy the REST API instead of scraping locally. Unset = standalone.
@@ -81,6 +112,39 @@ async def _fetch_torrents(
     return [Torrent.model_validate(row) for row in data]
 
 
+async def _fetch_search_torrents(
+    params: dict[str, str],
+) -> tuple[list[Torrent], tuple[SourceOutcome, ...]]:
+    """Fetch search results and validated source outcomes from the remote API."""
+    response = await _api().post("/torrent/search", params=params)
+    response.raise_for_status()
+    data = response.json()
+    outcomes: list[SourceOutcome] = []
+    try:
+        raw_outcomes = json.loads(response.headers.get("X-Search-Outcomes", "[]"))
+    except (TypeError, ValueError):
+        raw_outcomes = []
+    if isinstance(raw_outcomes, list):
+        for item in raw_outcomes:
+            if not isinstance(item, dict):
+                continue
+            source = item.get("source")
+            status = item.get("status")
+            rows = item.get("rows", 0)
+            if (
+                not isinstance(source, str)
+                or not isinstance(status, str)
+                or source not in _OUTCOME_SOURCES
+                or status not in {"ok", "empty", "timeout", "error"}
+                or not isinstance(rows, int)
+                or isinstance(rows, bool)
+                or rows < 0
+            ):
+                continue
+            outcomes.append(SourceOutcome(source, cast(SourceStatus, status), rows))
+    return [Torrent.model_validate(row) for row in data], tuple(outcomes)
+
+
 @mcp.tool()
 async def available_sources() -> list[str]:
     """Get the list of available torrent sources."""
@@ -123,6 +187,42 @@ def _wrap_untrusted(body: str) -> str:
 
 def _format_torrents(found_torrents: list[Torrent], *, by_source: bool = False) -> str:
     return _wrap_untrusted(_torrent_listing(found_torrents, by_source=by_source))
+
+
+def _search_coverage(outcomes: tuple[SourceOutcome, ...]) -> str:
+    """Summarize source availability without exposing raw errors."""
+    if not outcomes:
+        return ""
+    responding = [item for item in outcomes if item.status in {"ok", "empty"}]
+    unavailable = [item for item in outcomes if item.status not in {"ok", "empty"}]
+    with_results = sum(item.status == "ok" and item.rows > 0 for item in responding)
+    summary = (
+        f"Search coverage: {len(responding)}/{len(outcomes)} sources responded"
+        f" ({with_results} returned results)."
+    )
+    if unavailable:
+        details = ", ".join(f"{item.source} ({item.status})" for item in unavailable)
+        summary = f"{summary} Unavailable: {details}."
+    return summary
+
+
+def _format_search(
+    found_torrents: list[Torrent], outcomes: tuple[SourceOutcome, ...]
+) -> str:
+    """Format results with an explicit partial-failure summary for agents."""
+    summary = _search_coverage(outcomes)
+    if not found_torrents:
+        responding = sum(item.status in {"ok", "empty"} for item in outcomes)
+        if outcomes and responding == 0:
+            return (
+                f"No torrents found: all {len(outcomes)} sources were unavailable. "
+                "Retry shortly or narrow the query."
+            )
+        if summary:
+            return f"No torrents found. {summary}"
+        return "No torrents found"
+    body = _format_torrents(found_torrents)
+    return f"{summary}\n{body}" if summary else body
 
 
 def _torrent_listing(found_torrents: list[Torrent], *, by_source: bool) -> str:
@@ -183,14 +283,15 @@ async def search_torrents(
     _ = user_intent
     logger.info("Searching torrents (%d chars)", len(query))
     if API_BASE_URL:
-        found_torrents = await _fetch_torrents(
-            "/torrent/search", {"query": query, "max_items": "20"}, post=True
+        found_torrents, outcomes = await _fetch_search_torrents(
+            {"query": query, "max_items": "20"}
         )
     else:
-        found_torrents = await torrent_search_api.search_torrents(query)
-    if not found_torrents:
-        return "No torrents found"
-    return _format_torrents(found_torrents)
+        (
+            found_torrents,
+            outcomes,
+        ) = await torrent_search_api.search_torrents_with_outcomes(query)
+    return _format_search(found_torrents, outcomes)
 
 
 @mcp.tool()

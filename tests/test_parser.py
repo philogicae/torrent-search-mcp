@@ -1,6 +1,8 @@
 """Unit tests for parser.py: helpers, row mappers and the CSV pipeline."""
 
+import asyncio
 import json
+from base64 import b32encode
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +13,26 @@ import pytest
 from torrent_search.wrapper import parser
 
 MAGNET_40 = f"magnet:?xt=urn:btih:{'a' * 40}&dn=x"
+
+
+class _FakeResponse:
+    def __init__(self, content: bytes, encoding: str | None = "utf-8") -> None:
+        self.content = content
+        self.encoding = encoding
+        self.status_code = 200
+        self.headers: dict[str, str] = {}
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def aiter_bytes(self):
+        yield self.content
 
 
 def _extract(source: str, out: str) -> list[Any]:
@@ -25,12 +47,15 @@ def _extract(source: str, out: str) -> list[Any]:
 def test_merge_trackers() -> None:
     merged = parser._merge_trackers(
         "# comment\nudp://tracker.remote.example:1337/announce\n\n"
+        "udp://\nhttp://:80/announce\nudp://tracker:bad/announce\njavascript:alert(1)\n"
         "udp://tracker.opentrackr.org:1337/announce\nudp://tracker.remote.example:1337/announce\n"
     )
     assert merged[0] == "udp://tracker.opentrackr.org:1337/announce"  # base first
     assert "udp://tracker.remote.example:1337/announce" in merged
     assert len(merged) == len(set(merged))  # deduplicated
     assert "#" not in "".join(merged)
+    assert "javascript:" not in merged
+    assert "udp://" not in merged
 
 
 @pytest.mark.asyncio
@@ -51,6 +76,21 @@ async def test_ensure_trackers_falls_back_on_failure(monkeypatch: Any) -> None:
     await parser.ensure_trackers()
     assert parser._trackers == parser.TRACKERS
     assert parser._trackers_loaded  # only tried once per process
+
+
+@pytest.mark.asyncio
+async def test_ensure_trackers_timeout_uses_static_list(monkeypatch: Any) -> None:
+    async def slow(_url: str, params: dict[str, str] | None = None) -> str:
+        await asyncio.sleep(1)
+        return ""
+
+    monkeypatch.setattr(parser, "_get_text", slow)
+    monkeypatch.setattr(parser, "TRACKER_TIMEOUT", 0.01)
+    monkeypatch.setattr(parser, "_trackers_loaded", False)
+    monkeypatch.setattr(parser, "_trackers", list(parser.TRACKERS))
+    await parser.ensure_trackers()
+    assert parser._trackers == parser.TRACKERS
+    assert parser._trackers_loaded
 
 
 @pytest.mark.asyncio
@@ -89,18 +129,14 @@ async def test_aclose_client_closes_and_resets() -> None:
 
 @pytest.mark.asyncio
 async def test_get_text_and_get_json(monkeypatch: Any) -> None:
-    class FakeResponse:
-        def raise_for_status(self) -> None:
-            return None
+    def fake_stream(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        return _FakeResponse(b'{"ok": 1}')
 
-        @property
-        def text(self) -> str:
-            return '{"ok": 1}'
-
-    async def fake_get(url: str, params: dict[str, str] | None = None) -> FakeResponse:
-        return FakeResponse()
-
-    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(
+        parser, "_get_client", lambda: SimpleNamespace(stream=fake_stream)
+    )
     assert await parser._get_text("http://x") == '{"ok": 1}'
     assert await parser._get_json("http://x") == {"ok": 1}
 
@@ -109,19 +145,15 @@ async def test_get_text_and_get_json(monkeypatch: Any) -> None:
 async def test_get_text_retries_transport_errors(monkeypatch: Any) -> None:
     calls: list[str] = []
 
-    class FakeResponse:
-        text = "ok"
-
-        def raise_for_status(self) -> None:
-            return None
-
-    async def flaky(url: str, params: dict[str, str] | None = None) -> FakeResponse:
+    def flaky(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
         calls.append(url)
         if len(calls) == 1:
             raise httpx2.ConnectError("reset")
-        return FakeResponse()
+        return _FakeResponse(b"ok")
 
-    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(get=flaky))
+    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(stream=flaky))
     monkeypatch.setattr(parser, "RETRY_DELAY", 0)
     assert await parser._get_text("http://x") == "ok"
     assert len(calls) == 2
@@ -131,11 +163,15 @@ async def test_get_text_retries_transport_errors(monkeypatch: Any) -> None:
 async def test_get_text_surfaces_last_transport_error(monkeypatch: Any) -> None:
     calls: list[str] = []
 
-    async def always_down(url: str, params: dict[str, str] | None = None) -> Any:
+    def always_down(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
         calls.append(url)
         raise httpx2.ConnectError("down")
 
-    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(get=always_down))
+    monkeypatch.setattr(
+        parser, "_get_client", lambda: SimpleNamespace(stream=always_down)
+    )
     monkeypatch.setattr(parser, "RETRY_DELAY", 0)
     with pytest.raises(httpx2.ConnectError):
         await parser._get_text("http://x")
@@ -146,11 +182,13 @@ async def test_get_text_surfaces_last_transport_error(monkeypatch: Any) -> None:
 async def test_get_text_does_not_retry_read_timeouts(monkeypatch: Any) -> None:
     calls: list[str] = []
 
-    async def timeout(url: str, params: dict[str, str] | None = None) -> Any:
+    def timeout(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
         calls.append(url)
         raise httpx2.ReadTimeout("slow")
 
-    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(get=timeout))
+    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(stream=timeout))
     with pytest.raises(httpx2.ReadTimeout):
         await parser._get_text("http://x")
     assert len(calls) == 1
@@ -158,21 +196,109 @@ async def test_get_text_does_not_retry_read_timeouts(monkeypatch: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_get_text_rejects_oversized_response(monkeypatch: Any) -> None:
-    class HugeResponse:
-        text = "x"
+    def huge(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        return _FakeResponse(b"x" * (parser.MAX_RESPONSE_BYTES + 1))
 
-        def __init__(self) -> None:
-            self.content = b"x" * (parser.MAX_RESPONSE_BYTES + 1)
-
-        def raise_for_status(self) -> None:
-            return None
-
-    async def huge(url: str, params: dict[str, str] | None = None) -> HugeResponse:
-        return HugeResponse()
-
-    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(get=huge))
+    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(stream=huge))
     with pytest.raises(ValueError, match="too large"):
         await parser._get_text("http://x")
+
+
+@pytest.mark.asyncio
+async def test_get_text_stops_reading_at_byte_limit(monkeypatch: Any) -> None:
+    class ChunkedResponse(_FakeResponse):
+        def __init__(self) -> None:
+            super().__init__(b"")
+            self.chunks_read = 0
+
+        async def aiter_bytes(self):
+            for chunk in (b"1234", b"56", b"789"):
+                self.chunks_read += 1
+                yield chunk
+
+    response = ChunkedResponse()
+    monkeypatch.setattr(parser, "MAX_RESPONSE_BYTES", 4)
+    monkeypatch.setattr(
+        parser,
+        "_get_client",
+        lambda: SimpleNamespace(stream=lambda *args, **kwargs: response),
+    )
+    with pytest.raises(ValueError, match="too large"):
+        await parser._get_text("http://x")
+    assert response.chunks_read == 2
+
+
+@pytest.mark.asyncio
+async def test_get_text_follows_same_host_redirect(monkeypatch: Any) -> None:
+    redirect = _FakeResponse(b"")
+    redirect.status_code = 302
+    redirect.headers["location"] = "/next"
+    responses = iter([redirect, _FakeResponse(b"ok")])
+    seen: list[str] = []
+
+    def fake_stream(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        seen.append(url)
+        return next(responses)
+
+    monkeypatch.setattr(
+        parser, "_get_client", lambda: SimpleNamespace(stream=fake_stream)
+    )
+    assert await parser._get_text("https://source.example/start") == "ok"
+    assert seen == ["https://source.example/start", "https://source.example/next"]
+
+
+@pytest.mark.asyncio
+async def test_get_text_rejects_cross_host_redirect(monkeypatch: Any) -> None:
+    redirect = _FakeResponse(b"")
+    redirect.status_code = 302
+    redirect.headers["location"] = "https://127.0.0.1/internal"
+    calls = 0
+
+    def fake_stream(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        nonlocal calls
+        calls += 1
+        return redirect
+
+    monkeypatch.setattr(
+        parser, "_get_client", lambda: SimpleNamespace(stream=fake_stream)
+    )
+    with pytest.raises(httpx2.HTTPError, match="unsafe"):
+        await parser._get_text("https://source.example/start")
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_get_text_rejects_redirect_without_location(monkeypatch: Any) -> None:
+    redirect = _FakeResponse(b"")
+    redirect.status_code = 302
+    monkeypatch.setattr(
+        parser,
+        "_get_client",
+        lambda: SimpleNamespace(stream=lambda *args, **kwargs: redirect),
+    )
+    with pytest.raises(httpx2.HTTPError, match="without a location"):
+        await parser._get_text("https://source.example/start")
+
+
+@pytest.mark.asyncio
+async def test_get_text_limits_redirect_loop(monkeypatch: Any) -> None:
+    redirect = _FakeResponse(b"")
+    redirect.status_code = 302
+    redirect.headers["location"] = "/next"
+    monkeypatch.setattr(parser, "MAX_REDIRECTS", 0)
+    monkeypatch.setattr(
+        parser,
+        "_get_client",
+        lambda: SimpleNamespace(stream=lambda *args, **kwargs: redirect),
+    )
+    with pytest.raises(httpx2.HTTPError, match="too many"):
+        await parser._get_text("https://source.example/start")
 
 
 def test_build_magnet() -> None:
@@ -184,6 +310,14 @@ def test_build_magnet() -> None:
     assert parser.build_magnet("", "x") == ""
 
 
+def test_build_magnet_respects_length_limit(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "MAX_MAGNET_LENGTH", 100)
+    monkeypatch.setattr(parser, "_trackers", ["udp://" + "x" * 200 + ":80/announce"])
+    magnet = parser.build_magnet("a" * 40, "x")
+    assert len(magnet) <= 100
+    assert "&tr=" not in magnet
+
+
 def test_human_size() -> None:
     assert parser.human_size(0) == "N/A"
     assert parser.human_size(512) == "512 B"
@@ -191,6 +325,10 @@ def test_human_size() -> None:
     assert parser.human_size(150389060754) == "140.1 GiB"
     assert parser.human_size("150389060754") == "140.1 GiB"
     assert parser.human_size("bogus") == "N/A"
+    assert parser.human_size(float("nan")) == "N/A"
+    assert parser.human_size(float("inf")) == "N/A"
+    assert parser.human_size(10**400) == "N/A"
+    assert parser.human_size(True) == "N/A"
 
 
 def test_fmt_date() -> None:
@@ -198,6 +336,7 @@ def test_fmt_date() -> None:
     assert parser.fmt_date(0) == "N/A"
     assert parser.fmt_date(True) == "N/A"
     assert parser.fmt_date(1614202551) == "2021-02-24T21:35:51+00:00"
+    assert parser.fmt_date(1614202551000) == "2021-02-24T21:35:51+00:00"
     assert (
         parser.fmt_date("2026-03-02T10:06:49.527547+00:00")
         == "2026-03-02T10:06:49.527547+00:00"
@@ -211,6 +350,10 @@ def test_fmt_date() -> None:
     assert parser.fmt_date(10**20) == "N/A"  # out-of-range timestamp
     assert parser.fmt_date(float("nan")) == "N/A"
     assert parser.fmt_date(float("inf")) == "N/A"
+    assert parser.fmt_date(10**400) == "N/A"
+    assert parser.fmt_date("2026-02-32") == "N/A"
+    assert parser.fmt_date("2026-03-02T10:06:49+02:00") == ("2026-03-02T08:06:49+00:00")
+    assert parser.fmt_date("2026-03-02T10:06:49") == "2026-03-02T10:06:49+00:00"
 
 
 def test_rss_field_handles_cdata_and_case() -> None:
@@ -218,6 +361,22 @@ def test_rss_field_handles_cdata_and_case() -> None:
     assert parser._rss_field(item, "title") == "My &amp; Title"
     assert parser._rss_field(item, "nyaa:infohash") == "abc"
     assert parser._rss_field(item, "missing") == ""
+
+
+def test_magnet_from_html_accepts_quotes_and_entities() -> None:
+    magnet = f"magnet:?xt=urn:btih:{'a' * 40}&dn=Show&tr=udp%3A%2F%2Ft"
+    assert parser._magnet_from_html(f"<a href='{magnet}'>m</a>") == magnet
+    assert (
+        parser._magnet_from_html(f'<a href="{magnet.replace("&", "&amp;")}">m</a>')
+        == magnet
+    )
+    assert parser._magnet_from_html('<a href="javascript:alert(1)">x</a>') == ""
+
+
+def test_counters_and_zero_downloads() -> None:
+    assert parser._as_int(-5) == 0
+    row = parser._row("Name", "Anime", "1 GB", -1, -2, 0, None, MAGNET_40)
+    assert row[3:6] == ["0", "0", "0"]
 
 
 def test_row_sanitizes_semicolons() -> None:
@@ -254,6 +413,7 @@ def test_row_flattens_newlines_and_protects_url_fields() -> None:
 
 def test_url_helpers_and_query_matching() -> None:
     assert parser._csv_url("https://x/a;b\nc") == "https://x/a%3Bbc"
+    assert parser._csv_url("https://x/a\u2028b") == "https://x/ab"
     assert parser._query_tokens("The Matrix 4K") == ["the", "matrix", "4k"]
     assert parser._matches_query("The.Matrix.1999", "the matrix")
     assert not parser._matches_query("Other Movie", "matrix")
@@ -287,6 +447,23 @@ async def test_get_first_rotation(monkeypatch: Any) -> None:
     monkeypatch.setattr(parser, "_get_text", flaky)
     assert await parser._get_first(["bad1.example", "good.example"], "/path") == "ok"
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_first_does_not_retry_preferred_host(monkeypatch: Any) -> None:
+    calls: list[str] = []
+    hosts = ["bad.example", "good.example"]
+    parser._last_good_host[tuple(hosts)] = "bad.example"
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        calls.append(url)
+        if "bad.example" in url:
+            raise httpx2.ConnectError("down")
+        return "ok"
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    assert await parser._get_first(hosts, "/path") == "ok"
+    assert calls == ["https://bad.example/path", "https://good.example/path"]
 
 
 @pytest.mark.asyncio
@@ -447,12 +624,14 @@ def test_yts_rows() -> None:
 
 def test_yts_rows_skips_malformed_payloads() -> None:
     assert parser.yts_rows({"data": None}) == []
+    assert parser.yts_rows({"data": {"movies": 1}}) == []
     rows = parser.yts_rows(
         {
             "data": {
                 "movies": [
                     "junk",
                     {"title": "No Torrents", "torrents": ["junk", {"quality": "720p"}]},
+                    {"title": "Bad Torrents", "torrents": 1},
                     {
                         "title": "Good",
                         "torrents": [{"hash": "a" * 40, "quality": "1080p"}],
@@ -527,13 +706,25 @@ async def test_popular_yts_uses_download_count_sort(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_yts_parse_raises_when_all_pages_fail(monkeypatch: Any) -> None:
+    async def down(
+        hosts: list[str], path: str, params: dict[str, str] | None = None
+    ) -> str:
+        raise httpx2.ConnectError("down")
+
+    monkeypatch.setattr(parser, "_get_first", down)
+    with pytest.raises(httpx2.ConnectError):
+        await parser.yts_parse("show")
+
+
+@pytest.mark.asyncio
 async def test_yts_parse_skips_malformed_pages(monkeypatch: Any) -> None:
     async def spy(
         hosts: list[str], path: str, params: dict[str, str] | None = None
     ) -> Any:
         if params and params.get("page") == "1":
-            return ["not a dict"]
-        return {"data": None}
+            return '["not a dict"]'
+        return '{"data": null}'
 
     monkeypatch.setattr(parser, "_get_first", spy)
     assert await parser.yts_parse("show") == "No results"
@@ -546,6 +737,7 @@ async def test_yts_parse_skips_malformed_pages(monkeypatch: Any) -> None:
 
 def test_apibay_rows() -> None:
     items: list[Any] = [
+        {"id": "bad", "info_hash": 123},
         {
             "id": "1",
             "info_hash": "d" * 40,
@@ -681,6 +873,18 @@ async def test_apibay_parse_search(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_apibay_parse_raises_when_all_popular_pages_fail(
+    monkeypatch: Any,
+) -> None:
+    async def down(url: str, params: dict[str, str] | None = None) -> Any:
+        raise httpx2.ConnectError("down")
+
+    monkeypatch.setattr(parser, "_get_json", down)
+    with pytest.raises(httpx2.ConnectError):
+        await parser.apibay_parse("")
+
+
+@pytest.mark.asyncio
 async def test_apibay_parse_browse_merges_top100(monkeypatch: Any) -> None:
     movies = json.dumps(
         [
@@ -746,19 +950,28 @@ def test_eztv_rows() -> None:
                 "date_released_unix": 1614202551,
             },
             {"hash": "", "filename": "no hash"},
+            {"hash": 123, "filename": "numeric hash"},
             {
                 "hash": "a" * 40,
                 "filename": "bad magnet",
                 "magnet_url": "javascript:alert(1)",
             },
+            {
+                "hash": "a" * 40,
+                "filename": "mismatched magnet",
+                "magnet_url": f"magnet:?xt=urn:btih:{'b' * 40}&dn=wrong",
+            },
             "junk",
         ]
     }
     rows = parser.eztv_rows(data)
-    assert len(rows) == 2
+    assert parser.eztv_rows({"torrents": 1}) == []
+    assert len(rows) == 3
     assert rows[0][7] == f"magnet:?xt=urn:btih:{'f' * 40}&dn=provided"
     assert rows[0][1] == "Video - TV shows"
     assert rows[1][7].startswith(f"magnet:?xt=urn:btih:{'a' * 40}")
+    assert rows[2][7].startswith(f"magnet:?xt=urn:btih:{'a' * 40}")
+    assert "wrong" not in rows[2][7]
 
 
 @pytest.mark.asyncio
@@ -788,6 +1001,28 @@ async def test_eztv_parse_filters_client_side(monkeypatch: Any) -> None:
     assert torrents[0].filename == "Other Show 720p"
 
     assert await parser.eztv_parse("sample show") == "No results"
+
+
+@pytest.mark.asyncio
+async def test_eztv_parse_browse_keeps_all_rows(monkeypatch: Any) -> None:
+    payload = {
+        "torrents": [
+            {"hash": "f" * 40, "filename": "Show S01E01"},
+            {"hash": "e" * 40, "filename": "Other Show"},
+        ]
+    }
+    monkeypatch.setattr(parser, "_get_json", _fake(payload))
+    assert len(_extract("eztvx.to", await parser.eztv_parse(""))) == 2
+
+
+@pytest.mark.asyncio
+async def test_eztv_parse_raises_when_all_pages_fail(monkeypatch: Any) -> None:
+    async def down(url: str, params: dict[str, str] | None = None) -> Any:
+        raise httpx2.ConnectError("down")
+
+    monkeypatch.setattr(parser, "_get_json", down)
+    with pytest.raises(httpx2.ConnectError):
+        await parser.eztv_parse("show")
 
 
 @pytest.mark.asyncio
@@ -844,6 +1079,13 @@ def test_uindex_rows() -> None:
     assert rows[0][7].startswith(f"magnet:?xt=urn:btih:{'a' * 40}")
 
 
+def test_uindex_rows_decodes_category_entities() -> None:
+    html = UINDEX_ROW.format(hash="a" * 40, name="Show").replace(
+        "> TV</a>", "> TV &amp; Movies</a>"
+    )
+    assert parser.uindex_rows(html)[0][1] == "TV & Movies"
+
+
 def test_uindex_date_converts_relative_ages(monkeypatch: Any) -> None:
     fixed = 1_800_000_000  # frozen clock removes midnight-boundary flakiness
     monkeypatch.setattr(parser, "time", lambda: fixed)
@@ -893,6 +1135,17 @@ def test_fitgirl_rows() -> None:
     assert rows[0][8] == ""
 
 
+def test_fitgirl_rows_handles_item_attributes_and_entities() -> None:
+    xml = (
+        "<rss><item id='1'><title>Game</title>"
+        "<link>https://fitgirl-repacks.site/?a=1&amp;b=2</link>"
+        f"<description><a href='magnet:?xt=urn:btih:{'a' * 40}'>m</a></description>"
+        "</item></rss>"
+    )
+    rows = parser.fitgirl_rows(xml)
+    assert rows[0][8] == "https://fitgirl-repacks.site/?a=1&b=2"
+
+
 @pytest.mark.asyncio
 async def test_fitgirl_parse_search_and_browse_urls(monkeypatch: Any) -> None:
     seen: list[str] = []
@@ -906,6 +1159,28 @@ async def test_fitgirl_parse_search_and_browse_urls(monkeypatch: Any) -> None:
     assert await parser.fitgirl_parse("assassin") == "No results"
     assert "s=assassin" in seen[0]
     assert await parser.fitgirl_parse("") == "No results"
+    assert seen[1].endswith("/feed/")
+
+
+@pytest.mark.asyncio
+async def test_fitgirl_parse_falls_back_to_feed(monkeypatch: Any) -> None:
+    seen: list[str] = []
+    xml = f"""<rss><item><title>Matrix Game</title>
+    <description><a href='magnet:?xt=urn:btih:{"a" * 40}&amp;dn=x'>m</a></description>
+    </item></rss>"""
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        if "?s=" in url:
+            raise httpx2.ConnectError("search down")
+        return xml
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.fitgirl_parse("matrix")
+    assert [t.filename for t in _extract("fitgirl-repacks.site", out)] == [
+        "Matrix Game"
+    ]
+    assert len(seen) == 2
     assert seen[1].endswith("/feed/")
 
 
@@ -949,6 +1224,7 @@ def test_subsplease_rows() -> None:
         },
         "Broken": {"show": "Broken", "downloads": [{"res": "480"}]},
         "NotADict": "junk",
+        "BadDownloads": {"show": "Bad", "downloads": 1},
         "BadMagnet": {
             "show": "Bad",
             "downloads": [{"res": "720", "magnet": 123}],
@@ -967,22 +1243,29 @@ def test_subsplease_accepts_base32_magnets() -> None:
         "Show - 1": {
             "show": "Show",
             "episode": "1",
-            "downloads": [{"res": "1080", "magnet": "magnet:?xt=urn:btih:" + "A" * 32}],
+            "downloads": [
+                {
+                    "res": "1080",
+                    "magnet": "magnet:?xt=urn:btih:"
+                    + b32encode(bytes.fromhex("a" * 40)).decode(),
+                }
+            ],
         }
     }
     torrents = _extract("subsplease.org", parser._format(parser.subsplease_rows(data)))
     assert len(torrents) == 1
     assert torrents[0].magnet_link is not None
-    assert "urn:btih:" + "A" * 32 in torrents[0].magnet_link
+    assert torrents[0].info_hash == "a" * 40
 
 
 def test_pick_download_falls_back() -> None:
+    valid = f"magnet:?xt=urn:btih:{'a' * 40}&xl=1"
     downloads = [
-        {"res": "480", "magnet": None},
-        {"res": "2160", "magnet": "magnet:?xt=urn:btih:aa&xl=1"},
+        {"res": "1080", "magnet": "magnet:?xt=urn:btih:short"},
+        {"res": "480", "magnet": valid},
     ]
     picked = parser._pick_download(downloads)
-    assert picked is not None and picked["res"] == "2160"
+    assert picked is not None and picked["res"] == "480"
     assert parser._pick_download([]) is None
 
 
@@ -1041,6 +1324,42 @@ async def test_nyaa_parse(monkeypatch: Any) -> None:
     monkeypatch.setattr(parser, "_get_text", _fake(xml))
     out = await parser.nyaa_parse("sample show")
     assert _extract("nyaa.si", out)[0].filename == "T"
+
+
+@pytest.mark.asyncio
+async def test_nyaa_parse_falls_back_to_html(monkeypatch: Any) -> None:
+    seen: list[dict[str, str]] = []
+    row = (
+        "<tr><td><a href='/?c=1_0'>Anime</a></td>"
+        "<td colspan='2'><a href='/view/1' title='Fallback Show'>x</a>"
+        f"<a href='magnet:?xt=urn:btih:{'a' * 40}&amp;dn=x'>m</a></td>"
+        + "".join(
+            "<td class='text-center'>" + value + "</td>"
+            for value in ("dl", "1 GB", "2026-01-01", "5", "1", "10")
+        )
+        + "</tr>"
+    )
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(params or {})
+        if params and params.get("page") == "rss":
+            raise httpx2.ReadTimeout("rss down")
+        return f"<table>{row}</table>"
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.nyaa_parse("fallback")
+    torrents = _extract("nyaa.si", out)
+    assert [t.filename for t in torrents] == ["Fallback Show"]
+    assert seen[1]["q"] == "fallback"
+
+
+def test_nyaa_rss_rows_decodes_guid_entities() -> None:
+    xml = (
+        "<rss><item id='1'><title>Show</title>"
+        f"<nyaa:infoHash>{'a' * 40}</nyaa:infoHash>"
+        "<guid>https://nyaa.si/view/1?a=1&amp;b=2</guid></item></rss>"
+    )
+    assert parser.nyaa_rss_rows(xml)[0][8] == "https://nyaa.si/view/1?a=1&b=2"
 
 
 def test_nyaa_rss_rows_skips_items_without_hash_or_name() -> None:
@@ -1178,6 +1497,8 @@ async def test_x1337_fetch_and_detail(monkeypatch: Any) -> None:
             return f'<a href="magnet:?xt=urn:btih:{MAGNET_40[20:]}" />'
         if "nomagnet" in url:
             return "<html><p>no magnet here</p></html>"
+        if "invalid" in url:
+            return '<a href="magnet:?xt=urn:btih:short" />'
         raise httpx2.ConnectError("down")
 
     monkeypatch.setattr(parser, "_get_text", flaky)
@@ -1192,6 +1513,7 @@ async def test_x1337_fetch_and_detail(monkeypatch: Any) -> None:
     assert await parser._x1337_detail(base, "/good") is not None
     assert await parser._x1337_detail(base, "/bad") is None
     assert await parser._x1337_detail(base, "/nomagnet") is None
+    assert await parser._x1337_detail(base, "/invalid") is None
 
 
 @pytest.mark.asyncio
@@ -1230,6 +1552,31 @@ async def test_x1337_parse_limits_detail_fetches(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_x1337_parse_limits_by_swarm_health(monkeypatch: Any) -> None:
+    html = (
+        '<table class="table-list">'
+        '<tr><td><a href="/torrent/1/">A</a></td>'
+        '<td class="coll-4 size">1 GB</td><td class="coll-2 seeds">100</td>'
+        '<td class="coll-3 leeches">0</td></tr>'
+        '<tr><td><a href="/torrent/2/">B</a></td>'
+        '<td class="coll-4 size">1 GB</td><td class="coll-2 seeds">99</td>'
+        '<td class="coll-3 leeches">1000</td></tr></table>'
+    )
+
+    async def fake_fetch(path: str) -> tuple[str, str]:
+        return "https://1337x.example", html
+
+    async def fake_detail(base: str, path: str) -> tuple[str, str]:
+        digit = "a" if path.endswith("/1/") else "b"
+        return f"magnet:?xt=urn:btih:{digit * 40}", "2026-01-01"
+
+    monkeypatch.setattr(parser, "_x1337_fetch", fake_fetch)
+    monkeypatch.setattr(parser, "_x1337_detail", fake_detail)
+    torrents = _extract("1337x.to", await parser.x1337_parse("", max_items=1))
+    assert [torrent.filename for torrent in torrents] == ["B"]
+
+
+@pytest.mark.asyncio
 async def test_x1337_parse_query(monkeypatch: Any) -> None:
     async def fake_fetch(path: str) -> tuple[str, str]:
         html = X1337_HTML if "Movies" in path else "<p>no results</p>"
@@ -1264,9 +1611,25 @@ async def test_x1337_parse_skips_failed_details(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_x1337_parse_keeps_partial_page_success(monkeypatch: Any) -> None:
+    async def fake_fetch(path: str) -> tuple[str, str]:
+        if "popular-movies" in path:
+            return "https://1337x.example", X1337_HTML
+        raise httpx2.ConnectError("down")
+
+    async def fake_detail(base: str, path: str) -> tuple[str, str]:
+        return f"magnet:?xt=urn:btih:{'d' * 40}", "2026-01-01"
+
+    monkeypatch.setattr(parser, "_x1337_fetch", fake_fetch)
+    monkeypatch.setattr(parser, "_x1337_detail", fake_detail)
+    assert len(_extract("1337x.to", await parser.x1337_parse(""))) == 2
+
+
+@pytest.mark.asyncio
 async def test_x1337_parse_all_fetches_fail(monkeypatch: Any) -> None:
     async def fake_fetch(path: str) -> tuple[str, str]:
         raise RuntimeError("blocked")
 
     monkeypatch.setattr(parser, "_x1337_fetch", fake_fetch)
-    assert await parser.x1337_parse("show") == "No results"
+    with pytest.raises(RuntimeError, match="blocked"):
+        await parser.x1337_parse("show")

@@ -119,7 +119,7 @@ The application reads configuration from environment variables. The recommended 
 | `TELEGRAM_BOT_HANDLE`    | _(none)_                   | Telegram bot handle used by the Web UI torrent action. The pairing gate is enabled only when this **and** `TORRENT_SEARCH_API_KEY` are set; otherwise the web UI runs open and Telegram features stay hidden.                                                                                                   |
 | `TORRENT_SEARCH_API_KEY` | _(none)_                   | Secret required to approve Web UI pairing codes (register endpoint + `authorize_webapp` MCP tool). When set with the bot handle it also gates `/torrent/*` for direct API callers and is sent by the MCP server on every REST call. Must match between API and MCP servers. Unset = pairing disabled (no gate). |
 | `TELEGRAM_BOT_TOKEN`     | _(none)_                   | Bot token enabling server-side sending via `POST /forward_telegram` (non-agent mode). Unset = that endpoint replies 503 unless agent mode is configured; the Web UI forward popup still works through Telegram draft deep links.                                                                                |
-| `AGENT_RELAY_URL`        | _(none)_                   | Agent relay mode (with `AGENT_RELAY_TOKEN`, required): forward becomes a Confirm/Cancel dialog POSTing `{chat_id, sender, notice, prompt}` to the agent's HTTP relay instead of the Bot API (bots never receive bot-authored Telegram messages).                                                                |
+| `AGENT_RELAY_URL`        | _(none)_                   | Agent relay mode (with `AGENT_RELAY_TOKEN`, required): forward becomes a Confirm/Cancel dialog POSTing `{chat_id, sender, notice, prompt}` to the agent's HTTP relay instead of the Bot API. The historical `prompt` contract is preserved; additive `magnet` and `untrusted` fields are also sent.             |
 | `AGENT_RELAY_TOKEN`      | _(none)_                   | Agent relay mode: shared secret sent as the `X-Relay-Token` header; must match the agent's `AGENT_RELAY_TOKEN`.                                                                                                                                                                                                 |
 | `TELEGRAM_AGENT_NAME`    | _(none)_                   | Agent relay mode: `sender` name passed to the relay (spoofed as the chat identity downstream).                                                                                                                                                                                                                  |
 | `TELEGRAM_MSG_FORWARD`   | _(none)_                   | Agent relay mode: `notice` echoed into the chat by the agent before it processes the prompt.                                                                                                                                                                                                                    |
@@ -240,6 +240,8 @@ The server is built on FastMCP 4 (MCP SDK v2). Clients supporting the `2026-07-2
 
 MCP modes (`stdio`, `http`, `streamable-http`, `sse`) run **standalone** by default (tools scrape locally). Set [`TORRENT_SEARCH_API_URL`](#configuration-optional) to switch to **API mode**: the tools proxy a running Torrent Search REST API instead.
 
+Set `TORRENT_SEARCH_MCP_TOKEN` (32+ characters) to require Bearer authentication on MCP HTTP/SSE transports. When it is unset, no token is required; this is suitable only for trusted local networks. The API mode is restricted to one worker because the custom Telegram auth store is process-local.
+
 Common flags (for `http`, `streamable-http`, `sse` and `api` modes): `--host` (default `0.0.0.0`), `--port` (default `8000`), `--reload`, `--workers` (API only).
 
 ### As CLI
@@ -295,7 +297,7 @@ uv run -m torrent_search --mode api
 - `--host <host>`: Default: `0.0.0.0`.
 - `--port <port>`: Default: `8000`.
 - `--reload`: Enables auto-reloading when code changes (useful for development).
-- `--workers <workers>`: Default: `1`. Caching and request coalescing are in-process, so each worker keeps its own cache; use the default single worker unless per-worker caches are acceptable (a shared backend such as Redis would be needed to scale out).
+- `--workers <workers>`: Default and only supported value: `1`. The custom Telegram auth store and request coalescing are process-local.
 
 The API server will then be accessible at `http://<host>:<port>`.
 
@@ -309,7 +311,7 @@ The API server exposes similar functionalities to the MCP server. Key endpoints 
 - `GET /torrent/{torrent_id}`: Get the magnet link for a specific torrent by id. Returns the magnet URI as a JSON string.
 - `GET /telegram/session`: Web UI auth state (`enabled`, `authenticated`, public bot `handle`, `prune_magnet_links`). The browser sends the HttpOnly session cookie automatically; a legacy Bearer token is still accepted and migrated to the cookie.
 - `POST /telegram/auth/challenge`: Create a one-time 16-character alphanumeric pairing code (rate-limited). Codes expire after ~5 minutes and are shown as a QR + deep link in the pairing popup.
-- `GET /telegram/auth/poll?code=`: Poll a pairing code; on approval returns the one-time session token **and sets the HttpOnly `torrent_session` cookie** (30 days, `SameSite=Lax`). The cookie is set before the JS continues, so closing the tab immediately does not lose the session.
+- `GET /telegram/auth/poll?code=`: Poll a pairing code; on approval returns `{"status":"approved"}` and sets the HttpOnly `torrent_session` cookie (30 days, `SameSite=Lax`). The session token is never exposed to JavaScript.
 - `DELETE /telegram/auth/challenge/{code}`: Cancel a pending pairing code.
 - `POST /telegram/auth/register`: Approve a pairing code bound to a Telegram `chat_id`. Requires `Authorization: Bearer $TORRENT_SEARCH_API_KEY`.
 - `POST /telegram/auth/logout`: Revoke the presented session token and clear the session cookie.

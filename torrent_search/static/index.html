@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Torrent Search</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌊</text></svg>" />
-    <script data-key="oat.min.js" data-src="https://unpkg.com/@knadh/oat@1.1.0/oat.min.js" defer></script>
-    <link rel="stylesheet" data-key="oat.min.css" data-src="https://unpkg.com/@knadh/oat@1.1.0/oat.min.css" />
-    <script data-key="qrcode.js" data-src="https://unpkg.com/qrcode-generator@2.0.4/dist/qrcode.js" defer></script>
+    <script src="/static/vendor/oat.min.js" defer></script>
+    <link rel="stylesheet" href="/static/vendor/oat.min.css" />
+    <script src="/static/vendor/qrcode.js" defer></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -27,6 +27,7 @@
         --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         --up: #2ee56b;
         --down: #ff6169;
+        --warning: #ffb454;
         /* Orbit spinner: pastel rings pop on the night sky. */
         --orbit-blue: #91daffa5;
         --orbit-green: #91ffbfa5;
@@ -55,8 +56,8 @@
         --raised: #192033;
         --border: #26334d;
         --border-faint: #0d1220;
-        --border-strong: #3c4e70;
-        --text-muted: #60769b;
+        --border-strong: #6b82a8;
+        --text-muted: #7590b8;
         --text-2: #8ab4f0;
         --text-3: #c2ddff;
         --text: #e8f5ff;
@@ -85,6 +86,9 @@
         --accent: #3e6208;
         --accent-dim: rgba(62, 98, 8, 0.16);
         --accent-line: #c5ff4a;
+        --up: #16803c;
+        --down: #b42332;
+        --warning: #9a5500;
         --input-bg: #ffffff;
         --src-fg-s: 60%;
         --src-fg-l: 22%;
@@ -451,6 +455,7 @@
         width: 100%;
         height: 2.2rem;
         box-sizing: border-box;
+        appearance: none;
         background: color-mix(in srgb, var(--input-bg) 40%, transparent);
         border: 1px solid var(--border);
         border-radius: 4px;
@@ -464,6 +469,12 @@
       }
       #query::placeholder {
         color: var(--text-muted);
+      }
+      #query::-webkit-search-decoration,
+      #query::-webkit-search-cancel-button,
+      #query::-webkit-search-results-button {
+        -webkit-appearance: none;
+        appearance: none;
       }
       #toolbar button {
         height: 2.2rem;
@@ -866,7 +877,7 @@
         display: flex;
         gap: 0.5rem;
         font-family: var(--mono);
-        font-size: 0.62rem;
+        font-size: 0.72rem;
         color: var(--text-muted);
         white-space: nowrap;
         overflow: hidden;
@@ -1004,6 +1015,68 @@
       #empty-state .empty-glyph {
         font-size: 1.6rem;
         opacity: 0.6;
+      }
+      .toast-container,
+      .toast-message {
+        pointer-events: none;
+      }
+      #search-status,
+      #error-state {
+        margin: 0.55rem 0.75rem;
+        padding: 0.55rem 0.7rem;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        line-height: 1.45;
+        color: var(--text-2);
+        background: var(--raised);
+      }
+      #search-status[hidden],
+      #error-state[hidden] {
+        display: none;
+      }
+      #search-status.partial {
+        border-color: var(--warning);
+        color: var(--warning);
+      }
+      #error-state {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        border-color: var(--down);
+        color: var(--down);
+      }
+      #error-state button {
+        flex-shrink: 0;
+        min-height: 2rem;
+      }
+      .tile-toggle {
+        display: none;
+        min-width: 2rem;
+        min-height: 2rem;
+        padding: 0;
+        border: 0;
+        background: none;
+        color: var(--text-muted);
+        cursor: pointer;
+      }
+      .tile-more {
+        display: block;
+        width: 100%;
+        padding: 0.55rem;
+        border: 0;
+        border-top: 1px solid var(--border-faint);
+        background: var(--raised);
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        cursor: pointer;
+      }
+      .tile-row {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 3rem;
       }
       /* Footer */
       #page-footer {
@@ -1188,14 +1261,14 @@
         margin: var(--space-3) 0 0;
         text-align: center;
         font-family: var(--mono);
-        font-size: 0.68rem;
+        font-size: 0.72rem;
         letter-spacing: 0.06em;
         color: var(--text-2);
         min-height: 1rem;
       }
       #auth-status.waiting,
       #tg-status.waiting {
-        color: #ffb454;
+        color: var(--warning);
         animation: authPulse 1.2s ease-in-out infinite;
       }
       @keyframes authPulse {
@@ -1345,7 +1418,7 @@
           grid-template-columns: 1fr;
           padding: 0.45rem;
         }
-        /* Accordion tiles: whole title bar toggles, one open at a time. */
+        /* Accordion tiles: a native button toggles one section at a time. */
         .tile {
           height: auto; /* desktop pins 16rem; collapsed must hug the head */
           max-height: none;
@@ -1367,18 +1440,16 @@
           display: grid;
           grid-template-columns: minmax(0, 1fr);
         }
-        .tile-chevron {
+        .tile-toggle {
           display: inline-flex;
+          align-items: center;
+          justify-content: center;
           margin-left: auto;
-          color: var(--text-muted);
           font-size: 0.7rem;
           transition: transform 0.15s ease;
         }
-        .tile.open .tile-chevron {
+        .tile.open .tile-toggle {
           transform: rotate(180deg);
-        }
-        .tile-head {
-          cursor: pointer;
         }
       }
     </style>
@@ -1427,7 +1498,9 @@
         </div>
 
         <article id="results-card">
-          <div id="loading">
+          <div id="search-status" class="search-status" role="status" aria-live="polite" hidden></div>
+          <div id="error-state" role="alert" hidden><span id="error-message"></span><button id="btn-retry" type="button">Retry</button></div>
+          <div id="loading" role="status" aria-live="polite">
             <div class="spinner-box">
               <div class="blue-orbit leo"></div>
               <div class="green-orbit leo"></div>
@@ -1438,7 +1511,7 @@
             </div>
             <div class="loading-label">Loading...</div>
           </div>
-          <div id="empty-state" hidden><span class="empty-glyph">⌀</span><span>No torrents found</span></div>
+          <div id="empty-state" role="status" aria-live="polite" hidden><span class="empty-glyph">⌀</span><span id="empty-message">No torrents found</span></div>
           <div class="results-scroll" id="table-wrap" hidden>
             <table id="results">
               <colgroup>
@@ -1500,9 +1573,9 @@
         <div class="qr-box center" id="auth-qr" aria-label="Pairing QR code"></div>
         <div class="or-sep"><span>- OR -</span></div>
         <div class="dlg-actions row">
-          <button id="auth-open">Open in Telegram</button>
-          <button id="auth-web-btn" title="Open the t.me page in a new tab">t.me ↗</button>
-          <button id="auth-copy-msg" title="Copy the prompt message to send to the agent">Copy Prompt</button>
+          <button id="auth-open" disabled>Open in Telegram</button>
+          <button id="auth-web-btn" title="Open the t.me page in a new tab" disabled>t.me ↗</button>
+          <button id="auth-copy-msg" title="Copy the prompt message to send to the agent" disabled>Copy Prompt</button>
         </div>
         <p id="auth-status" class="pair-status waiting" role="status" aria-live="polite">Waiting for approval...</p>
       </div>
@@ -1536,11 +1609,8 @@
         <p id="tg-status" class="pair-status" role="status" aria-live="polite"></p>
       </div>
     </dialog>
-    <script src="https://unpkg.com/@knadh/indexed-cache@0.4.4/dist/indexed-cache.min.js"></script>
     <script>
-      // The oat UI library loads through indexed-cache (async blob swap), so
-      // `ot` can be undefined when the app boots on a cold cache. Queue toasts
-      // fired before it lands; flush once it defines itself.
+      // Deferred vendor scripts may not be ready when the inline app boots.
       const otQueue = [];
       function toast(title, body, opts) {
         if (window.ot && window.ot.toast) window.ot.toast(title, body, opts);
@@ -1559,10 +1629,6 @@
       let otValue;
 
       // ---- Theme (house default: dark, persisted choice wins) -----------------
-      const ic = new IndexedCache();
-      ic.init()
-        .then(() => ic.load())
-        .catch(() => {});
       const themeBtn = document.getElementById("theme-toggle");
       function setTheme(theme) {
         document.body.dataset.theme = theme;
@@ -1581,6 +1647,7 @@
 
       // ---- State --------------------------------------------------------------
       let rows = [];
+      let popularLimit = 100;
       // Popular sections ordered by traffic (TorrentFreak 2026 ranking),
       // using the public display domains (the API aliases its scraping
       // mirrors: apibay.org -> thepiratebay.org, yts.mx -> yts.vg).
@@ -1588,6 +1655,7 @@
       const SESSION_KEY = "telegram_session_token";
       let viewMode = "sections"; // "search" = table, "sections" = popular tiles
       const session = {
+        state: "loading",
         enabled: false,
         authenticated: false,
         handle: null,
@@ -1654,7 +1722,17 @@
       // must never become a javascript:/data: link in the DOM.
       function safeMagnet(value) {
         const s = String(value || "");
-        return /^magnet:\?[^\s]*xt=urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})(?:&|$)/i.test(s) ? s : "";
+        if (!/^magnet:\?/i.test(s) || /\s/.test(s)) return "";
+        try {
+          const params = new URLSearchParams(s.slice(8));
+          const valid = params.getAll("xt").some((xt) => {
+            const match = /^urn:btih:([0-9a-f]{40}|[a-z2-7]{32})$/i.exec(xt);
+            return match && !/^0+$/i.test(match[1]);
+          });
+          return valid ? s : "";
+        } catch {
+          return "";
+        }
       }
       function safeHttpUrl(value) {
         const s = String(value || "");
@@ -1673,15 +1751,19 @@
           .trim();
       }
 
-      // ---- View switching (spinner / empty / table / tiles) -------------------
+      // ---- View switching (spinner / empty / error / table / tiles) -----------
       function showLoading() {
+        $("search-status").hidden = true;
+        $("error-state").hidden = true;
         $("loading").hidden = false;
+        paintOrbit(performance.now());
         $("empty-state").hidden = true;
         $("table-wrap").hidden = true;
         $("tiles").hidden = true;
       }
-      function showEmpty() {
+      function showEmpty(message = "No torrents found") {
         $("loading").hidden = true;
+        $("empty-message").textContent = message;
         $("empty-state").hidden = false;
         $("table-wrap").hidden = true;
         $("tiles").hidden = true;
@@ -1695,6 +1777,34 @@
         $("table-wrap").hidden = viewMode !== "search" || compact;
         $("tiles").hidden = viewMode === "search" ? !compact : false;
       }
+      function showError(message) {
+        $("loading").hidden = true;
+        $("error-message").textContent = message;
+        $("error-state").hidden = false;
+        if (rows.length) showResults();
+        else {
+          $("empty-state").hidden = true;
+          $("table-wrap").hidden = true;
+          $("tiles").hidden = true;
+        }
+      }
+      function paintSearchStatus(outcomes, count) {
+        const status = $("search-status");
+        status.classList.remove("partial");
+        if (!Array.isArray(outcomes) || !outcomes.length) {
+          status.textContent = `${count} result${count === 1 ? "" : "s"}`;
+          status.hidden = false;
+          return;
+        }
+        const responding = outcomes.filter((item) => item.status === "ok" || item.status === "empty").length;
+        const unavailable = outcomes.filter((item) => item.status !== "ok" && item.status !== "empty");
+        status.textContent = `${count} result${count === 1 ? "" : "s"} · ${responding}/${outcomes.length} sources responded`;
+        if (unavailable.length) {
+          status.textContent += ` · unavailable: ${unavailable.map((item) => `${item.source} (${item.status})`).join(", ")}`;
+          status.classList.add("partial");
+        }
+        status.hidden = false;
+      }
 
       // ---- Row actions (search table + tiles + mobile cards) -------------------
       // Telegram ON: telegram popup + copy magnet. Telegram OFF: magnet link +
@@ -1702,11 +1812,8 @@
       function actionButtonsHtml(r) {
         const raw = String(r.magnet_link || "");
         const magnet = safeMagnet(raw);
-        const copy = magnet
-          ? `<button data-copy="${escapeHtml(magnet)}" title="Copy magnet link" aria-label="Copy magnet link">📋</button>`
-          : `<button title="No magnet link available" aria-label="No magnet link available" disabled>📋</button>`;
-        const none = `<span title="No magnet link available" aria-label="No magnet link available">🚫</span>`;
-        if (!magnet) return `${none}${copy}`;
+        const copy = magnet ? `<button data-copy="${escapeHtml(magnet)}" title="Copy magnet link" aria-label="Copy magnet link">📋</button>` : "";
+        if (!magnet) return "";
         if (session.enabled && session.authenticated && session.handle) {
           const attrs = [
             `data-magnet="${escapeHtml(magnet)}"`,
@@ -1854,10 +1961,8 @@
 
       // ---- Popular tiles -------------------------------------------------------
       function buildSections() {
-        const bySeeders = (a, b) => b.seeders - a.seeders;
-        // Top section lists every result; per-source sections repeat their
-        // own full share, both sorted by seeders descending.
-        const sections = [{ label: "🏆 Top Torrents", rows: [...rows].sort(bySeeders) }];
+        const byHealth = (a, b) => (b.seeders ?? 0) + (b.leechers ?? 0) - (a.seeders ?? 0) - (a.leechers ?? 0);
+        const sections = [{ label: "🏆 Top Torrents", rows: [...rows].sort(byHealth) }];
         const bySource = new Map();
         for (const r of rows) {
           const key = r.source || "unknown";
@@ -1865,7 +1970,7 @@
           bySource.get(key).push(r);
         }
         const sources = [...bySource.keys()].sort((a, b) => sourceRank(a) - sourceRank(b) || a.localeCompare(b));
-        for (const s of sources) sections.push({ label: s, rows: bySource.get(s).sort(bySeeders) });
+        for (const s of sources) sections.push({ label: s, rows: bySource.get(s).sort(byHealth) });
         return sections.filter((section) => section.rows.length);
       }
 
@@ -1880,16 +1985,20 @@
               </div>`;
       }
 
-      function tileHtml(section, mobile) {
+      function tileHtml(section, mobile, index) {
         const isTop = section.label.startsWith("🏆");
         const hue = !isTop ? hueFor(section.label) : null;
         const titleColor = hue === null ? "var(--accent)" : `hsl(${hue} var(--src-fg-s) var(--src-fg-l))`;
         const title = isTop ? escapeHtml(section.label) : sourceLinkHtml(section.label, "", 'class="tile-source-link"');
         const openClass = mobile && isTop ? " open" : "";
-        const rowsHtml = section.rows.map((r) => tileRowHtml(r, "")).join("");
+        const visibleRows = isTop ? section.rows.slice(0, popularLimit) : section.rows;
+        const rowsHtml = visibleRows.map((r) => tileRowHtml(r, "")).join("");
+        const bodyId = `tile-body-${index}`;
+        const expanded = !mobile || isTop ? "true" : "false";
+        const more = isTop && visibleRows.length < section.rows.length ? `<button class="tile-more" data-show-more>Show more (${section.rows.length - visibleRows.length} remaining)</button>` : "";
         return `<div class="tile${isTop ? " tile-top" : ""}${openClass}">
-            <div class="tile-head" data-tile-head><span class="tile-title" style="color: ${titleColor}">${title}</span><span class="tile-count">${section.rows.length}</span><span class="tile-chevron">▼</span></div>
-            <div class="tile-body">${rowsHtml}</div>
+            <div class="tile-head"><span class="tile-title" style="color: ${titleColor}">${title}</span><span class="tile-count">${section.rows.length}</span><button class="tile-toggle" data-tile-toggle aria-label="Toggle ${escapeHtml(section.label)}" aria-expanded="${expanded}" aria-controls="${bodyId}">▼</button></div>
+            <div class="tile-body" id="${bodyId}">${rowsHtml}${more}</div>
           </div>`;
       }
 
@@ -1901,7 +2010,7 @@
       function renderTiles() {
         $("tiles").classList.remove("tile-cards");
         $("tiles").innerHTML = buildSections()
-          .map((section) => tileHtml(section, mobileQuery.matches))
+          .map((section, index) => tileHtml(section, mobileQuery.matches, index))
           .join("");
       }
 
@@ -1920,22 +2029,32 @@
       // Mobile accordion: the whole title bar toggles a tile; opening one
       // closes the others. Desktop tiles are always expanded.
       $("tiles").addEventListener("click", (e) => {
-        const head = e.target.closest("[data-tile-head]");
-        if (!head || e.target.closest("a")) return; // links navigate, never toggle
-        if (!mobileQuery.matches) return;
-        const tile = head.closest(".tile");
+        if (e.target.closest("[data-show-more]")) {
+          popularLimit += 100;
+          renderTiles();
+          return;
+        }
+        const toggle = e.target.closest("[data-tile-toggle]");
+        if (!toggle || !mobileQuery.matches) return;
+        const tile = toggle.closest(".tile");
         const wasOpen = tile.classList.contains("open");
-        document.querySelectorAll("#tiles .tile.open").forEach((t) => t.classList.remove("open"));
-        if (!wasOpen) tile.classList.add("open");
+        document.querySelectorAll("#tiles .tile.open").forEach((t) => {
+          t.classList.remove("open");
+          const button = t.querySelector("[data-tile-toggle]");
+          if (button) button.setAttribute("aria-expanded", "false");
+        });
+        if (!wasOpen) {
+          tile.classList.add("open");
+          toggle.setAttribute("aria-expanded", "true");
+        }
       });
       function applyTileMode() {
-        // Tile markup is identical on both layouts; only the mobile accordion
-        // open state differs, so toggle classes instead of rebuilding tiles.
-        document.querySelectorAll("#tiles .tile.open").forEach((t) => t.classList.remove("open"));
-        if (mobileQuery.matches) {
-          const top = document.querySelector("#tiles .tile-top");
-          if (top) top.classList.add("open");
-        }
+        document.querySelectorAll("#tiles .tile").forEach((tile) => {
+          const open = !mobileQuery.matches || tile.classList.contains("tile-top");
+          tile.classList.toggle("open", open);
+          const button = tile.querySelector("[data-tile-toggle]");
+          if (button) button.setAttribute("aria-expanded", String(open));
+        });
       }
       mobileQuery.addEventListener("change", () => {
         if (rows.length && viewMode === "sections") {
@@ -1966,7 +2085,7 @@
         }
       }
 
-      async function fetchJson(url, options) {
+      async function requestJson(url, options) {
         const res = await fetch(url, {
           cache: "no-store",
           credentials: "same-origin",
@@ -1980,23 +2099,41 @@
           session.authenticated = false;
           paintLock();
           showGate();
-          if (session.enabled) openAuthDialog();
+          if (session.state === "ready" && session.enabled) openAuthDialog();
         }
         if (!res.ok) {
           const err = new Error(`HTTP ${res.status}`);
           err.status = res.status;
           throw err;
         }
+        return res;
+      }
+      async function fetchJson(url, options) {
+        const res = await requestJson(url, options);
         return res.json();
       }
 
       let requestSeq = 0;
+      let activeController = null;
+      let lastRequest = null;
       // Server-side caps are 200; asking for 1000 used to be silently clamped
       // to whatever each provider happened to return and made huge payloads.
       const SEARCH_MAX_ITEMS = 200;
-      const POPULAR_PER_SOURCE = 100;
+      const POPULAR_PER_SOURCE = 25;
+      function parseOutcomes(res) {
+        try {
+          const value = JSON.parse(res.headers.get("X-Search-Outcomes") || "[]");
+          return Array.isArray(value) ? value.filter((item) => item && typeof item.source === "string" && ["ok", "empty", "timeout", "error"].includes(item.status)) : [];
+        } catch {
+          return [];
+        }
+      }
       async function run(url, options, activeBtn) {
         const seq = ++requestSeq;
+        if (activeController) activeController.abort();
+        const controller = new AbortController();
+        activeController = controller;
+        lastRequest = { url, options, activeBtn };
         showLoading();
         $("btn-search").disabled = true;
         $("btn-popular").disabled = true;
@@ -2004,25 +2141,32 @@
         const originalIcon = icon ? icon.textContent : null;
         if (icon) icon.textContent = "⏳";
         try {
-          const data = await fetchJson(url, options);
+          const res = await requestJson(url, { ...options, signal: controller.signal });
+          const data = await res.json();
           if (seq !== requestSeq) return; // a newer request superseded this one
-          rows = [...data].sort((a, b) => (b.seeders ?? 0) - (a.seeders ?? 0));
-          render(); // falls back to the empty state on its own
+          rows = [...data]; // preserve the backend's health ranking
+          paintSearchStatus(parseOutcomes(res), rows.length);
+          render();
         } catch (err) {
-          if (seq !== requestSeq) return;
-          rows = [];
-          showEmpty();
+          if (seq !== requestSeq || (err && err.name === "AbortError")) return;
           if (err && err.status === 401) return; // the gate dialog is already open
           const slow = err && err.status === 429;
-          toast(slow ? "Slow down: too many requests. Try again in a minute." : `Request failed: ${err.message}. Is the server running?`, "Torrent Search", { variant: slow ? "warning" : "danger" });
+          const message = slow ? "Too many requests. Try again in a minute." : `Request failed: ${err.message}.`;
+          showError(message);
+          if (rows.length) render();
+          toast(message, "Torrent Search", { variant: slow ? "warning" : "danger" });
         } finally {
           if (seq === requestSeq) {
+            activeController = null;
             if (icon && originalIcon !== null) icon.textContent = originalIcon;
             $("btn-search").disabled = false;
             $("btn-popular").disabled = false;
           }
         }
       }
+      $("btn-retry").onclick = () => {
+        if (lastRequest) run(lastRequest.url, lastRequest.options, lastRequest.activeBtn);
+      };
 
       function doSearch(updateUrl = true) {
         const q = $("query").value.trim();
@@ -2034,7 +2178,7 @@
         }
         viewMode = "search";
         if (updateUrl) setUrlQuery(q, currentQuery() !== q);
-        run(`/torrent/search?query=${encodeURIComponent(q)}&max_items=${SEARCH_MAX_ITEMS}`, { method: "POST" }, $("btn-search"));
+        run(`/torrent/search?query=${encodeURIComponent(q)}&max_items=${SEARCH_MAX_ITEMS}&per_source=25`, { method: "POST" }, $("btn-search"));
       }
 
       // `force` is set by the POPULAR button: the server drops its listing
@@ -2042,6 +2186,7 @@
       // cached listing so a warm server answers immediately.
       function doPopular(force, updateUrl = true) {
         viewMode = "sections";
+        popularLimit = 100;
         if (updateUrl) setUrlQuery("", Boolean(currentQuery()));
         run(`/torrent/popular?per_source=${POPULAR_PER_SOURCE}${force ? "&refresh=true" : ""}`, {}, $("btn-popular"));
       }
@@ -2084,7 +2229,7 @@
       $("btn-search").onclick = () => doSearch(true);
       $("btn-popular").onclick = () => doPopular(true, true);
       $("query").addEventListener("keydown", (e) => {
-        if (e.key === "Enter") doSearch(true);
+        if (e.key === "Enter" && !e.isComposing) doSearch(true);
       });
       window.addEventListener("popstate", loadFromUrl);
 
@@ -2104,6 +2249,7 @@
         if (session.enabled) {
           lock.textContent = session.authenticated ? "🔓" : "🔒";
           lock.title = session.authenticated ? `Telegram access granted (@${session.handle}) - click to log out` : "Telegram access: not authenticated - click to pair";
+          lock.setAttribute("aria-label", lock.title);
         }
       }
 
@@ -2115,10 +2261,12 @@
           session.handle = state.handle || null;
           session.prune = !!state.prune_magnet_links;
           session.agent_name = state.agent_name || null;
+          session.state = "ready";
           // Sessions now live in an HttpOnly cookie set by the server. Clear
           // any legacy localStorage token once the cookie is known-good.
           if (session.authenticated) setToken("");
         } catch {
+          session.state = "unavailable";
           session.enabled = false;
           session.authenticated = true; // offline server: don't gate the UI
           session.handle = null;
@@ -2133,13 +2281,14 @@
           return;
         }
         if (session.authenticated) {
-          fetch("/telegram/auth/logout", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: authHeaders(),
-          })
-            .catch(() => {})
-            .finally(() => {
+          (async () => {
+            try {
+              const res = await fetch("/telegram/auth/logout", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: authHeaders(),
+              });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
               setToken("");
               session.authenticated = false;
               session.handle = null;
@@ -2149,7 +2298,10 @@
               });
               showGate();
               openAuthDialog();
-            });
+            } catch (err) {
+              toast(`Logout failed: ${err.message}`, "Telegram", { variant: "danger" });
+            }
+          })();
         } else {
           openAuthDialog();
         }
@@ -2185,8 +2337,7 @@
         if (cls) el.classList.add(cls);
       }
 
-      // Draw a QR for a deep link. The generator loads through indexed-cache
-      // like the toast lib, so retry until it lands (capped).
+      // Draw a QR for a deep link, retrying briefly while the vendor script loads.
       function drawQr(boxId, text, attempt) {
         if ((attempt || 0) > 20) return;
         if (!window.qrcode) {
@@ -2199,7 +2350,7 @@
           qr.make();
           $(boxId).innerHTML = qr.createSvgTag({
             cellSize: 4,
-            margin: 0,
+            margin: 4,
             scalable: true,
           });
         } catch {
@@ -2215,6 +2366,9 @@
 
       async function createChallenge() {
         stopAuthPolling();
+        ["auth-open", "auth-web-btn", "auth-copy-msg"].forEach((id) => {
+          $(id).disabled = true;
+        });
         setAuthStatus("Generating pairing code...");
         try {
           const data = await fetchJson("/telegram/auth/challenge", {
@@ -2235,6 +2389,9 @@
           };
           $("auth-open").dataset.app = links.app;
           $("auth-web-btn").dataset.web = links.web;
+          ["auth-open", "auth-web-btn", "auth-copy-msg"].forEach((id) => {
+            $(id).disabled = false;
+          });
           drawQr("auth-qr", links.app);
           // 5-minute countdown (server challenge TTL); on expiry the
           // challenge resets itself.
@@ -2265,8 +2422,9 @@
             setAuthStatus("Too many pairing polls - waiting a moment...", "bad");
             return;
           }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
-          if (data.status === "approved" && data.token) {
+          if (data.status === "approved") {
             stopAuthPolling();
             authCode = null;
             // The server also sets the HttpOnly session cookie on this poll
@@ -2297,7 +2455,8 @@
       // closes by itself once the code is approved. After any action the
       // countdown doubles as a fallback hint.
       $("auth-open").addEventListener("click", () => {
-        location.href = $("auth-open").dataset.app;
+        const url = $("auth-open").dataset.app;
+        if (url) location.href = url;
       });
       $("auth-web-btn").addEventListener("click", () => {
         const url = $("auth-web-btn").dataset.web;
@@ -2425,6 +2584,9 @@
       }
 
       function openTgDialog(ds) {
+        clearTimeout(tgTimer);
+        tgPayload = null;
+        $("tg-confirm").disabled = false;
         const raw = ds.magnet || "";
         const agentMode = !!session.agent_name;
         $("tg-classic").hidden = agentMode;
@@ -2500,13 +2662,14 @@
           }, 1200);
         } catch (err) {
           setTgStatus(`Forward failed: ${err.message}`, "bad");
-        } finally {
           btn.disabled = false;
         }
       });
       $("tg-cancel").addEventListener("click", () => tgDialog.close());
       $("tg-open").addEventListener("click", () => {
-        location.href = $("tg-open").dataset.app;
+        const url = $("tg-open").dataset.app;
+        if (!url) return;
+        location.href = url;
         clearTimeout(tgTimer);
         tgTimer = setTimeout(() => {
           setTgStatus("Telegram didn't open? The app may not be installed - use t.me or Copy Message instead.", "waiting");
@@ -2564,14 +2727,16 @@
         dur,
         delay,
       }));
-      function orbitFrame(now) {
-        if (!$("loading").hidden) {
-          const t = now / 1000;
-          for (const o of orbitConfigs) {
-            const p = (Math.max(t - o.delay, 0) / o.dur) % 1;
-            o.el.style.transform = `rotate3d(${o.x},${o.y},${o.z},${(o.sweep < 0 ? -o.sweep : 0) + o.sweep * p}deg)`;
-          }
+      function paintOrbit(now) {
+        if ($("loading").hidden) return;
+        const t = now / 1000;
+        for (const o of orbitConfigs) {
+          const p = (Math.max(t - o.delay, 0) / o.dur) % 1;
+          o.el.style.transform = `rotate3d(${o.x},${o.y},${o.z},${(o.sweep < 0 ? -o.sweep : 0) + o.sweep * p}deg)`;
         }
+      }
+      function orbitFrame(now) {
+        paintOrbit(now);
         requestAnimationFrame(orbitFrame);
       }
       requestAnimationFrame(orbitFrame);

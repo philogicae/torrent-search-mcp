@@ -70,6 +70,7 @@ services:
         required: false
     environment:
       TORRENT_SEARCH_API_URL: http://torrent-search-api:8000
+      TORRENT_SEARCH_MCP_TOKEN: ${TORRENT_SEARCH_MCP_TOKEN:-}
     <<: [*default-networks, *default-logging]
 
 volumes:

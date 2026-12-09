@@ -1,3 +1,21 @@
+## [4.8.0] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- UIndex: parse the redesigned top-list markup and use the inline `<time datetime>` UTC date instead of relative ages, restoring popular listings and tri-source search.
+- YTS: validate each mirror's JSON before accepting it, so a Cloudflare/HTML page no longer masks a working mirror; add `yts.pw` and start the rotation with live mirrors.
+- EZTV: rotate across `eztvx.to`, `eztv.wf` and `eztv.yt` instead of relying on a single host.
+
+### 🚀 Features
+
+- UIndex: match queries against the 7-day, 30-day and all-time top lists, deduplicated by magnet.
+- Fetching: shared page-gathering helper skips failed pages and raises only when every page fails.
+
+### ⚙️ Miscellaneous Tasks
+
+- Refactor: remove the unused `_get_first` helper and simplify source row counting.
+- Chore: refresh dependencies (FastAPI 0.166, FastMCP 4.2.7, httpx2 2.18.1, ty 1.3.0, uvicorn 0.56) and bump 4.7.0→4.8.0.
+
 ## [4.7.0] - 2026-11-29
 
 ### 🚀 Features

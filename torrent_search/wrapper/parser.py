@@ -11,13 +11,12 @@ import html
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from math import isfinite
 from re import DOTALL, sub
-from time import time
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -354,6 +353,18 @@ async def _get_json(url: str, params: dict[str, str] | None = None) -> Any:
 _last_good_host: dict[tuple[str, ...], str] = {}
 
 
+def _ordered_hosts(hosts: list[str]) -> list[str]:
+    """Mirror order, preferring the host that answered last."""
+    preferred = _last_good_host.get(tuple(hosts))
+    if not preferred:
+        return list(hosts)
+    return list(dict.fromkeys(h for h in (preferred, *hosts) if h in hosts))
+
+
+def _remember_host(hosts: list[str], host: str) -> None:
+    _last_good_host[tuple(hosts)] = host
+
+
 async def _first_host(
     hosts: list[str], path: str, params: dict[str, str] | None = None
 ) -> tuple[str, str]:
@@ -362,20 +373,15 @@ async def _first_host(
     The last host that answered is tried first next time: mirrors that 403 or
     redirect cost several wasted round trips per fetch otherwise.
     """
-    last_error: httpx2.HTTPError | None = None
-    preferred = _last_good_host.get(tuple(hosts))
-    ordered = (
-        list(dict.fromkeys(h for h in (preferred, *hosts) if h in hosts))
-        if preferred
-        else list(hosts)
-    )
-    for host in ordered:
+    last_error: Exception | None = None
+    for host in _ordered_hosts(hosts):
         try:
             text = await _get_text(f"https://{host}{path}", params)
-            _last_good_host[tuple(hosts)] = host
-            return host, text
-        except httpx2.HTTPError as e:
+        except (httpx2.HTTPError, ValueError) as e:
             last_error = e
+            continue
+        _remember_host(hosts, host)
+        return host, text
     if last_error:
         raise last_error
     raise RuntimeError(
@@ -383,12 +389,34 @@ async def _first_host(
     )  # pragma: no cover - hosts are never empty
 
 
-async def _get_first(
+async def _first_json(
     hosts: list[str], path: str, params: dict[str, str] | None = None
-) -> str:
-    """Fetch a path through a mirror rotation, returning the first answer."""
-    _, text = await _first_host(hosts, path, params)
-    return text
+) -> Any:
+    """Fetch JSON through a mirror rotation, skipping invalid payloads."""
+    last_error: Exception | None = None
+    for host in _ordered_hosts(hosts):
+        try:
+            text = await _get_text(f"https://{host}{path}", params)
+            data = json.loads(text)
+        except (httpx2.HTTPError, ValueError) as e:
+            last_error = e
+            continue
+        _remember_host(hosts, host)
+        return data
+    if last_error:
+        raise last_error
+    raise RuntimeError(
+        f"no hosts to try for {path}"
+    )  # pragma: no cover - hosts are never empty
+
+
+async def _gather_pages(awaitables: Iterable[Awaitable[Any]]) -> list[Any]:
+    """Await page fetches and raise only when every page failed."""
+    results = await asyncio.gather(*awaitables, return_exceptions=True)
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if errors and len(errors) == len(results):
+        raise errors[0]
+    return [result for result in results if not isinstance(result, BaseException)]
 
 
 _MAGNET_HREF = re.compile(
@@ -777,16 +805,10 @@ async def apibay_parse(query: str) -> str:
         data = await _get_json("https://apibay.org/q.php", {"q": q})
         items = data if isinstance(data, list) else []
     else:
-        pages = await asyncio.gather(
-            *(
-                _get_json(f"https://apibay.org/precompiled/data_top100_{c}.json")
-                for c in APIBAY_POPULAR_CATEGORIES
-            ),
-            return_exceptions=True,
+        pages = await _gather_pages(
+            _get_json(f"https://apibay.org/precompiled/data_top100_{c}.json")
+            for c in APIBAY_POPULAR_CATEGORIES
         )
-        errors = [page for page in pages if isinstance(page, BaseException)]
-        if errors and len(errors) == len(pages):
-            raise errors[0]
         items = [
             item
             for page in pages
@@ -833,6 +855,7 @@ def eztv_rows(data: dict[str, Any]) -> list[list[str]]:
     return rows
 
 
+EZTV_HOSTS = ["eztvx.to", "eztv.wf", "eztv.yt"]
 EZTV_PAGES = 2
 
 
@@ -840,19 +863,14 @@ async def eztv_parse(query: str) -> str:
     # ponytail: the EZTV API has no query search (it ignores `q`), so queries
     # are matched client-side against the latest releases. Two pages double
     # the candidate pool without slowing the source much (parallel fetch).
-    pages = await asyncio.gather(
-        *(
-            _get_json(
-                "https://eztvx.to/api/get-torrents",
-                {"limit": "100", "page": str(page)},
-            )
-            for page in range(1, EZTV_PAGES + 1)
-        ),
-        return_exceptions=True,
+    pages = await _gather_pages(
+        _first_json(
+            EZTV_HOSTS,
+            "/api/get-torrents",
+            {"limit": "100", "page": str(page)},
+        )
+        for page in range(1, EZTV_PAGES + 1)
     )
-    errors = [page for page in pages if isinstance(page, BaseException)]
-    if errors and len(errors) == len(pages):
-        raise errors[0]
     rows: list[list[str]] = []
     seen: set[str] = set()
     for page in pages:
@@ -1092,69 +1110,41 @@ async def subsplease_parse(query: str) -> str:
 # uindex.org - browse top list (search endpoint is Cloudflare-challenged)
 # ---------------------------------------------------------------------------
 UINDEX_TOP_URL = "https://uindex.org/top.php"
-
-_UINDEX_AGE = re.compile(
-    r"(\d+(?:\.\d+)?)\s+(second|minute|hour|day|week|month|year)s?\s+ago"
-)
-_UINDEX_AGE_SECONDS = {
-    "second": 1,
-    "minute": 60,
-    "hour": 3600,
-    "day": 86400,
-    "week": 604800,
-    "month": 2592000,
-    "year": 31536000,
-}
-
-
-def _uindex_date(value: str) -> str:
-    """Convert uIndex's relative ages ("2.9 days ago") to YYYY-MM-DD."""
-    match = _UINDEX_AGE.search(value)
-    if not match:
-        return fmt_date(value)
-    seconds = float(match.group(1)) * _UINDEX_AGE_SECONDS[match.group(2)]
-    try:
-        return datetime.fromtimestamp(time() - seconds, tz=timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
-    except (OverflowError, OSError, ValueError):
-        return "N/A"
+UINDEX_QUERY_RANGES = ("", "?t=30d", "?t=all")
 
 
 def uindex_rows(html_text: str) -> list[list[str]]:
-    """Parse the top-list table; the name link href is the magnet itself."""
+    """Parse the top-list table; magnets and UTC dates are inline."""
     rows: list[list[str]] = []
-    for tr in re.findall(
-        r'<tr[^>]*>\s*<td class="top-col-rank".*?</tr>', html_text, DOTALL
-    ):
+    for tr in re.findall(r"<tr[^>]*>.*?</tr>", html_text, DOTALL):
+        if 'class="c-rank"' not in tr:
+            continue
         magnet = _magnet_from_html(tr)
         name_match = re.search(
-            r"""href=["'](/details\.php\?id=\d+)["'][^>]*class=["'][^"']*sr-torrent-link[^"']*["'][^>]*>(.*?)</a>""",
+            r'<a class="uk-link" href="(/details\.php\?id=\d+)"[^>]*>(.*?)</a>',
             tr,
-            DOTALL | re.IGNORECASE,
+            DOTALL,
         )
         if not magnet or not name_match:
             continue
-        cat_match = re.search(r"sr-cat-badge[^>]*>(?:<svg.*?</svg>)?\s*([^<]+)</a>", tr)
-        size_match = re.search(r'class="sr-col-size">([^<]+)<', tr)
-        date_match = re.search(r'class="sr-col-uploaded"[^>]*>([^<]+)<', tr)
-        seeds_match = re.search(r'class="sr-seed">([\d,]+)<', tr)
-        leech_match = re.search(r'class="sr-leech">([\d,]+)<', tr)
+        cat_match = re.search(
+            r'class="uk-cat[^"]*"[^>]*>(?:<svg.*?</svg>)?\s*([^<]+)</a>',
+            tr,
+            DOTALL,
+        )
+        size_match = re.search(r'<td class="c-size">([^<]+)</td>', tr)
+        date_match = re.search(r'<td class="c-age"><time datetime="([^"]+)"', tr)
+        seeds_match = re.search(r'<span class="uk-s">([\d,]+)</span>', tr)
+        leech_match = re.search(r'<span class="uk-l">([\d,]+)</span>', tr)
         rows.append(
             _row(
-                html.unescape(
-                    sub(
-                        r"<[^>]+>",
-                        " ",
-                        sub(r"<span[^>]*>.*?</span>", "", name_match.group(2)),
-                    )
-                ).strip(),
-                (html.unescape(cat_match.group(1)).strip() if cat_match else "N/A"),
-                (size_match.group(1) if size_match else "N/A"),
-                (seeds_match.group(1).replace(",", "") if seeds_match else "0"),
-                (leech_match.group(1).replace(",", "") if leech_match else "0"),
+                html.unescape(sub(r"<[^>]+>", " ", name_match.group(2))).strip(),
+                html.unescape(cat_match.group(1)).strip() if cat_match else "N/A",
+                size_match.group(1) if size_match else "N/A",
+                seeds_match.group(1).replace(",", "") if seeds_match else "0",
+                leech_match.group(1).replace(",", "") if leech_match else "0",
                 None,
-                (_uindex_date(date_match.group(1)) if date_match else "N/A"),
+                date_match.group(1) if date_match else None,
                 magnet,
                 page_url=f"https://uindex.org{name_match.group(1)}",
             )
@@ -1163,20 +1153,31 @@ def uindex_rows(html_text: str) -> list[list[str]]:
 
 
 async def uindex_parse(query: str) -> str:
-    # ponytail: /search.php is Cloudflare-challenged for non-browsers, but
-    # /top.php is open and carries magnets inline, so queries are matched
-    # client-side against the current top list (same approach as EZTV).
-    xml = await _get_text(UINDEX_TOP_URL)
-    rows = uindex_rows(xml)
-    if query.strip():
-        rows = [r for r in rows if _matches_query(r[0], query)]
+    # /search.php stays Cloudflare-challenged for non-browsers, but top.php is
+    # open and carries magnets inline; queries are matched against the 7-day,
+    # 30-day and all-time top lists (only the 7-day list for the popular view).
+    q = query.strip()
+    suffixes = UINDEX_QUERY_RANGES if q else ("",)
+    pages = await _gather_pages(
+        _get_text(f"{UINDEX_TOP_URL}{suffix}") for suffix in suffixes
+    )
+    rows: list[list[str]] = []
+    seen: set[str] = set()
+    for page in pages:
+        for row in uindex_rows(page):
+            if row[7] in seen:
+                continue
+            seen.add(row[7])
+            rows.append(row)
+    if q:
+        rows = [row for row in rows if _matches_query(row[0], q)]
     return _format(rows)
 
 
 # ---------------------------------------------------------------------------
 # yts.mx - JSON API
 # ---------------------------------------------------------------------------
-YTS_HOSTS = ["yts.mx", "yts.am", "yts.rs"]
+YTS_HOSTS = ["yts.rs", "yts.pw", "yts.mx"]
 YTS_PAGES = 2
 
 
@@ -1230,18 +1231,10 @@ async def yts_parse(query: str, *, sort_by: str = "") -> str:
 
     async def fetch_page(page: int) -> Any:
         params = {**base_params, "page": str(page)}
-        return json.loads(
-            await _get_first(YTS_HOSTS, "/api/v2/list_movies.json", params)
-        )
+        return await _first_json(YTS_HOSTS, "/api/v2/list_movies.json", params)
 
     page_count = YTS_PAGES if not q else 1
-    pages = await asyncio.gather(
-        *(fetch_page(page) for page in range(1, page_count + 1)),
-        return_exceptions=True,
-    )
-    errors = [page for page in pages if isinstance(page, BaseException)]
-    if errors and len(errors) == len(pages):
-        raise errors[0]
+    pages = await _gather_pages(fetch_page(page) for page in range(1, page_count + 1))
     movies: list[Any] = []
     for data in pages:
         if isinstance(data, dict):

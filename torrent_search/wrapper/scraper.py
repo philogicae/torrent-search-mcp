@@ -75,7 +75,7 @@ async def _scrape_source_outcome(
     started = time()
     try:
         processed_text = await wait_for(parser(query), timeout=SOURCE_TIMEOUT)
-        rows = max(processed_text.count("\n"), 0)
+        rows = processed_text.count("\n")
         logger.debug(
             "Source %s returned %d rows in %.2fs.",
             source,

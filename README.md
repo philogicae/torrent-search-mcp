@@ -63,7 +63,7 @@ uvx torrent-search-mcp --mode api
 
 - API wrapper for **ThePirateBay**, **1337x**, **Nyaa**, **YTS**, **EZTV**, **FitGirl**, **SubsPlease** and **UIndex**.
 - 1337x searches cover Movies, TV, Games, Apps, Music and Anime categories (popular pages for the same set); TPB search maps the full category tree (video, audio, applications, games, other).
-- Search results are deduplicated across providers by BitTorrent info hash (the healthiest copy wins); short connection-reset retries and an 8 MiB response cap keep flaky sources contained.
+- Search results are deduplicated across providers by BitTorrent info hash (the healthiest copy wins); short connection-reset retries, YTS/EZTV mirror rotation and an 8 MiB response cap keep flaky sources contained.
 - Search URLs are shareable: `/?q=...` reopens the same search; browser back/forward switches between searches and popular.
 - MCP server interface (FastMCP 4) serving the `2026-07-28` protocol revision over `stdio` or streamable HTTP (`http`), with automatic negotiation of older handshake revisions and legacy transport aliases (`streamable-http`, `sse`).
 - API server interface for alternative HTTP access (e.g., for direct API calls or testing).
@@ -95,7 +95,7 @@ uvx torrent-search-mcp --mode api
 
 The API exposes public display domains where applicable: `apibay.org` is shown as `thepiratebay.org`, and `yts.mx` as `yts.vg`. Results may include a validated HTTP(S) `page_url` linking back to their source page.
 
-> **Note on UIndex:** the site exposes no programmatic search endpoint (its search path is protected by a browser challenge), so queries are matched client-side against its live top list - which conveniently carries magnet links inline.
+> **Note on UIndex:** the site exposes no programmatic search endpoint (its search path is protected by a browser challenge), so queries are matched client-side against its live 7-day, 30-day and all-time top lists - which conveniently carry magnet links and exact upload dates inline.
 
 Sources can be excluded individually via the [`EXCLUDE_SOURCES`](#configuration-optional) env var.
 

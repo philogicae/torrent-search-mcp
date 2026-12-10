@@ -107,6 +107,11 @@ async def test_ensure_trackers_idempotent_after_load(monkeypatch: Any) -> None:
     assert calls == []  # already loaded, no fetch
 
 
+def test_client_fails_fast_on_unreachable_hosts() -> None:
+    assert parser.TIMEOUT.connect == parser.CONNECT_TIMEOUT == 5.0
+    assert parser.TIMEOUT.read == 20
+
+
 def test_get_client_reuses_instance() -> None:
     parser._client = None
     first = parser._get_client()

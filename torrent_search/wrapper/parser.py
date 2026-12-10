@@ -42,7 +42,10 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-TIMEOUT = httpx2.Timeout(20)
+# Unreachable hosts (blocked sites, dead mirrors) otherwise hold every search for
+# the full read timeout, because a search waits for its slowest source.
+CONNECT_TIMEOUT = 5.0
+TIMEOUT = httpx2.Timeout(20, connect=CONNECT_TIMEOUT)
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_REDIRECTS = 5
 MAX_MAGNET_LENGTH = 4096

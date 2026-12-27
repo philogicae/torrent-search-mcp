@@ -3,6 +3,7 @@
 import asyncio
 from typing import Any
 
+import httpx2
 import pytest
 
 from torrent_search.wrapper import scraper
@@ -64,6 +65,18 @@ async def test_scrape_source_timeout_cuts_slow_source(monkeypatch: Any) -> None:
 
     result, outcome = await scraper._scrape_source_outcome(
         "yts.mx", slow_parser, "test"
+    )
+    assert result is None
+    assert outcome.status == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_scrape_source_http_timeout_maps_to_timeout() -> None:
+    async def timed_out_parser(query: str) -> str:
+        raise httpx2.ReadTimeout("slow source")
+
+    result, outcome = await scraper._scrape_source_outcome(
+        "nyaa.si", timed_out_parser, "test"
     )
     assert result is None
     assert outcome.status == "timeout"

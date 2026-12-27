@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Approve a Web UI pairing code on the Torrent Search REST API server.
-# Usage: approve.sh <token>
+# Usage: approve.sh <code>
 #
 # Configuration is read from the local .env file in the same directory:
 #   TEST_URL                 Base URL of the API server
@@ -34,7 +34,7 @@ if [ -z "${TORRENT_SEARCH_API_KEY:-}" ]; then
 fi
 
 if [ "$#" -ne 1 ]; then
-  echo "Usage: $0 <token>" >&2
+  echo "Usage: $0 <code>" >&2
   echo "" >&2
   echo "Approves a Web UI pairing code on $TEST_URL." >&2
   echo "Requires TEST_URL and TORRENT_SEARCH_API_KEY in $ENV_FILE." >&2

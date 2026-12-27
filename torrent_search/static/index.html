@@ -1649,8 +1649,8 @@
       let rows = [];
       let popularLimit = 100;
       // Popular sections ordered by traffic (TorrentFreak 2026 ranking),
-      // using the public display domains (the API aliases its scraping
-      // mirrors: apibay.org -> thepiratebay.org, yts.mx -> yts.vg).
+      // using public display domains (API maps scraping keys to display names:
+      // apibay.org -> thepiratebay.org, yts.mx -> yts.vg).
       const SOURCE_ORDER = ["thepiratebay.org", "1337x.to", "uindex.org", "eztvx.to", "yts.vg", "nyaa.si", "fitgirl-repacks.site", "subsplease.org"];
       const SESSION_KEY = "telegram_session_token";
       let viewMode = "sections"; // "search" = table, "sections" = popular tiles
@@ -2181,9 +2181,9 @@
         run(`/torrent/search?query=${encodeURIComponent(q)}&max_items=${SEARCH_MAX_ITEMS}&per_source=25`, { method: "POST" }, $("btn-search"));
       }
 
-      // `force` is set by the POPULAR button: the server drops its listing
-      // caches and re-scrapes every source. Boot/boot-after-pairing loads the
-      // cached listing so a warm server answers immediately.
+      // `force` is set by the POPULAR button: the server refreshes each
+      // source listing (falling back to its cached copy on failure). Boot
+      // loads the cached aggregate so a warm server answers immediately.
       function doPopular(force, updateUrl = true) {
         viewMode = "sections";
         popularLimit = 100;

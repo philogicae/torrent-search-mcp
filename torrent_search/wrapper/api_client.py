@@ -103,12 +103,7 @@ def _matches_reference(torrent: Torrent, source: str, ref_id: str) -> bool:
 
 
 def popular_key_builder(fn: Any, *args: Any, **kwargs: Any) -> str:
-    """Build the aiocache key for the popular listing (``per_source`` only).
-
-    aiocache calls ``key_builder(fn, *call_args)``; for the decorated bound
-    method ``args[0]`` is ``self``, so the limit comes from ``args[1]`` or
-    the ``per_source`` keyword - both spellings share one cache entry.
-    """
+    """Cache key on ``per_source`` only (positional and keyword calls share one entry)."""
     per_source = args[1] if len(args) > 1 else kwargs.get("per_source", 20)
     return str({"fn": getattr(fn, "__qualname__", ""), "per_source": per_source})
 
@@ -179,7 +174,7 @@ class TorrentSearchApi:
         found_torrents = _prepare_search_results(
             found_torrents, query, max_items, per_source
         )
-        self.CACHE.clean()  # Clean cache routine
+        self.CACHE.clean()
         self.CACHE.update(found_torrents)
         return found_torrents, outcomes
 
@@ -195,7 +190,7 @@ class TorrentSearchApi:
         )
         return torrents
 
-    @cached(ttl=POPULAR_TTL, key_builder=popular_key_builder)  # 5min
+    @cached(ttl=POPULAR_TTL, key_builder=popular_key_builder)
     async def _popular_cached(self, per_source: int | None = 20) -> list[Torrent]:
         """Five-minute cache front-end for :meth:`popular_torrents`."""
         return await self._popular_listing(per_source)
@@ -211,7 +206,7 @@ class TorrentSearchApi:
             ),
         )
         found_torrents = _prepare_popular_results(found_torrents, per_source)
-        self.CACHE.clean()  # Clean cache routine
+        self.CACHE.clean()
         self.CACHE.update(found_torrents)
         return found_torrents
 
@@ -227,9 +222,8 @@ class TorrentSearchApi:
             per_source: Optional maximum number of results kept per source
                 (best first). None keeps everything the source returned.
             refresh: When true, the 5-minute listing cache is dropped and every
-                source is asked for a new listing (used by the Web UI POPULAR
-                button); the aggregate cache is rebuilt on the next regular
-                call from the refreshed per-source listings.
+                source is refreshed (used by the Web UI POPULAR button); failed
+                refreshes may still serve their stale per-source listing.
 
         Returns:
             A list of torrent results ranked by seeders + leechers.
@@ -242,6 +236,9 @@ class TorrentSearchApi:
     async def get_torrent(self, torrent_id: str) -> str | None:
         """
         Get the magnet link for a previously found torrent.
+
+        Search-result IDs can re-run the search if the cache expired; popular IDs
+        are cache-only.
 
         Args:
             torrent_id: The ID of the torrent.
@@ -274,7 +271,7 @@ class TorrentSearchApi:
                 None,
             )
 
-        self.CACHE.clean()  # Clean cache routine
+        self.CACHE.clean()
 
         if found_torrent and found_torrent.magnet_link:
             return found_torrent.magnet_link

@@ -77,9 +77,8 @@ def _parse_session_entry(entry: Any) -> tuple[str, dict[str, float | str]] | Non
 class TelegramAuthStore:
     """Persistent session store: ``token hash -> chat id`` allow-list.
 
-    The file is re-read whenever its mtime+size change, so a standalone MCP
-    process and the REST API can share one ``authorized_tokens.json``.
-    The file is created empty if missing; a corrupt file fails closed.
+    Persisted by the API server and re-read whenever its mtime+size change.
+    Created empty if missing; a corrupt file fails closed.
     """
 
     def __init__(self, path: str | os.PathLike[str] | None = None) -> None:

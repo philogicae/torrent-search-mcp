@@ -34,6 +34,22 @@ class _FakeResponse:
         yield self.content
 
 
+class _StatusResponse(_FakeResponse):
+    def __init__(self, status_code: int, headers: dict[str, str] | None = None) -> None:
+        super().__init__(b"")
+        self.status_code = status_code
+        self.headers = headers or {}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            request = httpx2.Request("GET", "http://x")
+            raise httpx2.HTTPStatusError(
+                f"HTTP {self.status_code}",
+                request=request,
+                response=httpx2.Response(self.status_code, request=request),
+            )
+
+
 def _extract(source: str, out: str) -> list[Any]:
     return parser.extract_torrents([f"SOURCE -> {source}\n{out}"])
 
@@ -194,6 +210,59 @@ async def test_get_text_does_not_retry_read_timeouts(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_text_retries_retry_status(monkeypatch: Any) -> None:
+    responses = iter([_StatusResponse(429, {"retry-after": "0"}), _FakeResponse(b"ok")])
+    calls: list[str] = []
+
+    def fake_stream(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        calls.append(url)
+        return next(responses)
+
+    monkeypatch.setattr(
+        parser, "_get_client", lambda: SimpleNamespace(stream=fake_stream)
+    )
+    assert await parser._get_text("http://x") == "ok"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_text_raises_after_repeated_retry_status(monkeypatch: Any) -> None:
+    calls: list[str] = []
+
+    def always(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        calls.append(url)
+        return _StatusResponse(503)
+
+    monkeypatch.setattr(parser, "_get_client", lambda: SimpleNamespace(stream=always))
+    monkeypatch.setattr(parser, "RETRY_DELAY", 0)
+    with pytest.raises(httpx2.HTTPStatusError):
+        await parser._get_text("http://x")
+    assert len(calls) == 2
+
+
+def test_retry_after_seconds_parsing() -> None:
+    assert parser._retry_after_seconds(None, 0.2) == 0.2
+    assert parser._retry_after_seconds("7", 0.2) == 7.0
+    assert parser._retry_after_seconds("999", 0.2) == parser.MAX_RETRY_DELAY
+    assert (
+        parser._retry_after_seconds("Mon, 21 Oct 2099 07:28:00", 0.2)
+        == parser.MAX_RETRY_DELAY
+    )
+    assert parser._retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT", 0.2) == 0.0
+    assert parser._retry_after_seconds("not a date", 0.2) == 0.2
+
+
+def test_is_rss() -> None:
+    assert parser._is_rss("<rss><channel></channel></rss>")
+    assert parser._is_rss("<feed></feed>")
+    assert not parser._is_rss("<html>Just a moment...</html>")
+
+
+@pytest.mark.asyncio
 async def test_get_text_rejects_oversized_response(monkeypatch: Any) -> None:
     def huge(
         method: str, url: str, params: dict[str, str] | None = None
@@ -248,6 +317,41 @@ async def test_get_text_follows_same_host_redirect(monkeypatch: Any) -> None:
     )
     assert await parser._get_text("https://source.example/start") == "ok"
     assert seen == ["https://source.example/start", "https://source.example/next"]
+
+
+@pytest.mark.asyncio
+async def test_get_text_drops_params_after_redirect(monkeypatch: Any) -> None:
+    redirect = _FakeResponse(b"")
+    redirect.status_code = 302
+    redirect.headers["location"] = "/next?x=1"
+    responses = iter([redirect, _FakeResponse(b"ok")])
+    calls: list[tuple[str, dict[str, str] | None]] = []
+
+    def fake_stream(
+        method: str, url: str, params: dict[str, str] | None = None
+    ) -> _FakeResponse:
+        calls.append((url, params))
+        return next(responses)
+
+    monkeypatch.setattr(
+        parser, "_get_client", lambda: SimpleNamespace(stream=fake_stream)
+    )
+    assert await parser._get_text("https://source.example/start", {"a": "1"}) == "ok"
+    assert calls == [
+        ("https://source.example/start", {"a": "1"}),
+        ("https://source.example/next?x=1", None),
+    ]
+
+
+def test_next_source_url_rejects_port_and_userinfo() -> None:
+    with pytest.raises(httpx2.HTTPError, match="unsafe"):
+        parser._next_source_url(
+            "https://source.example/start", "https://source.example:8443/next"
+        )
+    with pytest.raises(httpx2.HTTPError, match="unsafe"):
+        parser._next_source_url(
+            "https://source.example/start", "https://user:pass@source.example/next"
+        )
 
 
 @pytest.mark.asyncio
@@ -485,6 +589,25 @@ async def test_first_host_no_hosts_raises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_first_host_validator_rotates(monkeypatch: Any) -> None:
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        return (
+            "<html>challenge</html>"
+            if "bad" in url
+            else '<table class="table-list"></table>'
+        )
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    host, text = await parser._first_host(
+        ["badv.example", "goodv.example"],
+        "/path",
+        validate=lambda value: "table-list" in value,
+    )
+    assert host == "goodv.example"
+    assert "table-list" in text
+
+
+@pytest.mark.asyncio
 async def test_first_json_skips_invalid_payloads(monkeypatch: Any) -> None:
     calls: list[str] = []
     hosts = ["badjson.example", "goodjson.example"]
@@ -691,6 +814,40 @@ def test_yts_rows_skips_malformed_payloads() -> None:
     )
     assert len(rows) == 1
     assert rows[0][0] == "Good [1080p]"
+
+
+def test_yts_rows_supports_new_schema_dates_and_url() -> None:
+    rows = parser.yts_rows(
+        {
+            "data": {
+                "movies": [
+                    {
+                        "title_long": "New Schema (2026)",
+                        "date_uploaded": "2026-12-26T21:35:31.609Z",
+                        "url": "https://movies-api.accel.li/movie/new-schema",
+                        "torrents": [
+                            {
+                                "hash": "a" * 40,
+                                "quality": "1080p",
+                                "type": "web",
+                                "size_bytes": 1000,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    assert rows[0][6] == "2026-12-26T21:35:31.609000+00:00"
+    assert rows[0][8] == "https://movies-api.accel.li/movie/new-schema"
+    assert parser.YTS_HOSTS == ["movies-api.accel.li", "yts.pw"]
+    assert parser.EZTV_HOSTS == [
+        "eztvx.to",
+        "eztv1.xyz",
+        "eztv.wf",
+        "eztv.tf",
+        "eztv.yt",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1023,6 +1180,24 @@ def test_eztv_rows() -> None:
     assert "wrong" not in rows[2][7]
 
 
+def test_eztv_rows_caps_provided_magnets(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "MAX_MAGNET_LENGTH", 20)
+    provided = f"magnet:?xt=urn:btih:{'f' * 40}&dn=" + "x" * 50
+    rows = parser.eztv_rows(
+        {
+            "torrents": [
+                {
+                    "hash": "f" * 40,
+                    "filename": "Show S01E01",
+                    "magnet_url": provided,
+                }
+            ]
+        }
+    )
+    assert rows[0][7] != provided
+    assert rows[0][7].startswith(f"magnet:?xt=urn:btih:{'f' * 40}")
+
+
 @pytest.mark.asyncio
 async def test_eztv_parse_filters_client_side(monkeypatch: Any) -> None:
     payload = {
@@ -1132,8 +1307,8 @@ UINDEX_ROW = (
     '<span class="uk-new">New</span></div></td>'
     '<td class="c-size">517.00 MB</td>'
     '<td class="c-age"><time datetime="2026-12-07T16:28Z" title="2026-12-07 16:28 UTC">1 d</time></td>'
-    '<td class="c-seed"><span class="uk-s">12,422</span></td>'
-    '<td class="c-leech"><span class="uk-l">21,234</span></td></tr>'
+    '<td class="c-seed"><span class="uk-sprite"></span><span class="uk-s s3">12,422</span></td>'
+    '<td class="c-leech"><span class="uk-l l1">21,234</span></td></tr>'
 )
 
 
@@ -1198,19 +1373,21 @@ async def test_uindex_parse_filters_client_side(monkeypatch: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_uindex_parse_merges_query_ranges(monkeypatch: Any) -> None:
-    base = parser.UINDEX_TOP_URL
+    monkeypatch.setattr(parser, "_last_good_host", {})
+    assert parser.UINDEX_HOSTS == ["uindex.org", "uindex.net"]
+    other = UINDEX_ROW.format(hash="f" * 40, name="Other")
     pages = {
-        base: UINDEX_ROW.format(hash="a" * 40, name="Sample A")
+        "": UINDEX_ROW.format(hash="a" * 40, name="Sample A")
         + UINDEX_ROW.format(hash="b" * 40, name="Sample B"),
-        f"{base}?t=30d": UINDEX_ROW.format(hash="b" * 40, name="Sample B")
+        "?t=30d": UINDEX_ROW.format(hash="b" * 40, name="Sample B")
         + UINDEX_ROW.format(hash="c" * 40, name="Sample C"),
-        f"{base}?t=all": UINDEX_ROW.format(hash="d" * 40, name="Sample D"),
+        "?t=all": UINDEX_ROW.format(hash="d" * 40, name="Sample D"),
     }
     seen: list[str] = []
 
     async def spy(url: str, params: dict[str, str] | None = None) -> str:
         seen.append(url)
-        return pages[url]
+        return pages.get(url.split("/top.php", 1)[1], other)
 
     monkeypatch.setattr(parser, "_get_text", spy)
     torrents = _extract("uindex.org", await parser.uindex_parse("sample"))
@@ -1220,7 +1397,27 @@ async def test_uindex_parse_merges_query_ranges(monkeypatch: Any) -> None:
         "Sample C",
         "Sample D",
     ]
-    assert seen == [base, f"{base}?t=30d", f"{base}?t=all"]
+    assert [url.split("/top.php", 1)[1] for url in seen] == list(
+        parser.UINDEX_QUERY_RANGES
+    )
+    assert all(url.startswith("https://uindex.org/top.php") for url in seen)
+
+
+@pytest.mark.asyncio
+async def test_uindex_parse_uses_mirror_host(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
+    seen: list[str] = []
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        if "https://uindex.org/" in url:
+            raise httpx2.ConnectError("down")
+        return UINDEX_ROW.format(hash="a" * 40, name="Sample")
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.uindex_parse("sample")
+    assert len(_extract("uindex.org", out)) == 1
+    assert "https://uindex.net/top.php" in seen
 
 
 @pytest.mark.asyncio
@@ -1315,6 +1512,39 @@ async def test_fitgirl_parse_falls_back_to_feed(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_fitgirl_parse_falls_back_when_search_returns_html(
+    monkeypatch: Any,
+) -> None:
+    seen: list[str] = []
+    xml = f"""<rss><item><title>Matrix Game</title>
+    <description><a href='magnet:?xt=urn:btih:{"a" * 40}&amp;dn=x'>m</a></description>
+    </item></rss>"""
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        if "?s=" in url:
+            return "<html>Just a moment...</html>"
+        return xml
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.fitgirl_parse("matrix")
+    assert [t.filename for t in _extract("fitgirl-repacks.site", out)] == [
+        "Matrix Game"
+    ]
+    assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_fitgirl_parse_rejects_invalid_feed(monkeypatch: Any) -> None:
+    async def challenge(url: str, params: dict[str, str] | None = None) -> str:
+        return "<html>Just a moment...</html>"
+
+    monkeypatch.setattr(parser, "_get_text", challenge)
+    with pytest.raises(httpx2.HTTPError, match="invalid RSS"):
+        await parser.fitgirl_parse("matrix")
+
+
+@pytest.mark.asyncio
 async def test_fitgirl_parse_filters_irrelevant_search_results(
     monkeypatch: Any,
 ) -> None:
@@ -1401,6 +1631,7 @@ def test_pick_download_falls_back() -> None:
 
 @pytest.mark.asyncio
 async def test_subsplease_parse_search_and_latest(monkeypatch: Any) -> None:
+    assert parser.SUBS_HOSTS == ["subsplease.org", "www.subsplease.org"]
     payload = json.dumps(
         {
             "Show - 1": {
@@ -1412,11 +1643,121 @@ async def test_subsplease_parse_search_and_latest(monkeypatch: Any) -> None:
             }
         }
     )
-    monkeypatch.setattr(parser, "_get_json", _fake(json.loads(payload)))
+    monkeypatch.setattr(parser, "_first_json", _fake(json.loads(payload)))
     out = await parser.subsplease_parse("sample show")
     assert _extract("subsplease.org", out)[0].filename == "Show - 1 [720p]"
     out = await parser.subsplease_parse("")
     assert _extract("subsplease.org", out)[0].filename == "Show - 1 [720p]"
+
+
+SUBS_RSS = """<rss><channel>
+<item><title>[SubsPlease] Romelia Senki (01-12) (1080p) [Batch]</title>
+<link>magnet:?xt=urn:btih:7W5DPYH2ESQDQ5IIQ5HKE3EMJSEELRKA&amp;dn=Romelia&amp;xl=1000</link>
+<guid>7W5DPYH2ESQDQ5IIQ5HKE3EMJSEELRKA</guid>
+<pubDate>Sun, 27 Dec 2026 11:27:01 +0000</pubDate>
+<category>Other</category>
+<subsplease:size>14.29 GiB</subsplease:size></item>
+<item><title>No Magnet</title></item>
+<item><title>Bad Magnet</title><link>magnet:?xt=urn:btih:short</link></item>
+</channel></rss>"""
+
+
+def test_subsplease_rss_rows() -> None:
+    rows = parser.subsplease_rss_rows(SUBS_RSS)
+    assert len(rows) == 1
+    assert rows[0][0] == "[SubsPlease] Romelia Senki (01-12) (1080p) [Batch]"
+    assert rows[0][1] == "Anime"
+    assert rows[0][2] == "14.29 GiB"
+    assert rows[0][6] == "2026-12-27T11:27:01+00:00"
+    assert rows[0][7].startswith("magnet:?xt=urn:btih:7W5DPYH2ESQDQ5IIQ5HKE3EMJSEELRKA")
+
+
+@pytest.mark.asyncio
+async def test_subsplease_parse_falls_back_to_rss(monkeypatch: Any) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(parser, "_last_good_host", {})
+
+    async def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("bad json")
+
+    async def rss(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        return SUBS_RSS
+
+    monkeypatch.setattr(parser, "_first_json", broken)
+    monkeypatch.setattr(parser, "_get_text", rss)
+    out = await parser.subsplease_parse("romelia")
+    assert [t.filename for t in _extract("subsplease.org", out)] == [
+        "[SubsPlease] Romelia Senki (01-12) (1080p) [Batch]"
+    ]
+    assert seen == ["https://subsplease.org/rss/"]
+    assert await parser.subsplease_parse("nope") == "No results"
+    assert len(_extract("subsplease.org", await parser.subsplease_parse(""))) == 1
+
+
+@pytest.mark.asyncio
+async def test_subsplease_parse_rejects_invalid_rss(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
+
+    async def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise httpx2.HTTPError("down")
+
+    async def challenge(url: str, params: dict[str, str] | None = None) -> str:
+        return "<html>Just a moment...</html>"
+
+    monkeypatch.setattr(parser, "_first_json", broken)
+    monkeypatch.setattr(parser, "_get_text", challenge)
+    with pytest.raises(httpx2.HTTPError, match="invalid source response"):
+        await parser.subsplease_parse("show")
+
+
+@pytest.mark.asyncio
+async def test_subsplease_parse_rotates_api_host(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
+    seen: list[str] = []
+    payload = {
+        "Show - 1": {
+            "show": "Show",
+            "episode": "1",
+            "downloads": [{"res": "720", "magnet": f"magnet:?xt=urn:btih:{'a' * 40}"}],
+        }
+    }
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        if "https://subsplease.org/" in url:
+            raise httpx2.ConnectError("down")
+        return json.dumps(payload)
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.subsplease_parse("show")
+    assert _extract("subsplease.org", out)[0].filename == "Show - 1 [720p]"
+    assert seen == [
+        "https://subsplease.org/api/",
+        "https://www.subsplease.org/api/",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_subsplease_parse_rotates_rss_host(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
+    seen: list[str] = []
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        if "https://www.subsplease.org/rss/" in url:
+            return SUBS_RSS
+        return "<html>Just a moment...</html>"
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.subsplease_parse("romelia")
+    assert len(_extract("subsplease.org", out)) == 1
+    assert seen == [
+        "https://subsplease.org/api/",
+        "https://www.subsplease.org/api/",
+        "https://subsplease.org/rss/",
+        "https://www.subsplease.org/rss/",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1450,6 +1791,7 @@ def test_nyaa_rss_rows() -> None:
 
 @pytest.mark.asyncio
 async def test_nyaa_parse(monkeypatch: Any) -> None:
+    assert parser.NYAA_HOSTS == ["nyaa.si", "nyaa.net"]
     xml = f"<rss><item><title>T</title><nyaa:infoHash>{'c' * 40}</nyaa:infoHash></item></rss>"
     monkeypatch.setattr(parser, "_get_text", _fake(xml))
     out = await parser.nyaa_parse("sample show")
@@ -1457,7 +1799,29 @@ async def test_nyaa_parse(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_nyaa_parse_falls_back_to_rss_mirror(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
+    seen: list[str] = []
+    xml = (
+        f"<rss><item><title>Mirror Show</title>"
+        f"<nyaa:infoHash>{'c' * 40}</nyaa:infoHash></item></rss>"
+    )
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(url)
+        if "nyaa.si" in url:
+            raise httpx2.ConnectError("down")
+        return xml
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.nyaa_parse("sample")
+    assert _extract("nyaa.si", out)[0].filename == "Mirror Show"
+    assert seen == ["https://nyaa.si/", "https://nyaa.net/"]
+
+
+@pytest.mark.asyncio
 async def test_nyaa_parse_falls_back_to_html(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
     seen: list[dict[str, str]] = []
     row = (
         "<tr><td><a href='/?c=1_0'>Anime</a></td>"
@@ -1480,7 +1844,44 @@ async def test_nyaa_parse_falls_back_to_html(monkeypatch: Any) -> None:
     out = await parser.nyaa_parse("fallback")
     torrents = _extract("nyaa.si", out)
     assert [t.filename for t in torrents] == ["Fallback Show"]
-    assert seen[1]["q"] == "fallback"
+    assert seen[-1]["q"] == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_nyaa_parse_falls_back_when_rss_returns_html(monkeypatch: Any) -> None:
+    monkeypatch.setattr(parser, "_last_good_host", {})
+    seen: list[dict[str, str]] = []
+    row = (
+        "<tr><td><a href='/?c=1_0'>Anime</a></td>"
+        "<td colspan='2'><a href='/view/1' title='Fallback Show'>x</a>"
+        f"<a href='magnet:?xt=urn:btih:{'a' * 40}&amp;dn=x'>m</a></td>"
+        "<td class='text-center'>dl</td><td class='text-center'>1 GB</td>"
+        "<td class='text-center'>2026-01-01</td><td class='text-center'>5</td>"
+        "<td class='text-center'>1</td><td class='text-center'>10</td></tr>"
+    )
+
+    async def flaky(url: str, params: dict[str, str] | None = None) -> str:
+        seen.append(params or {})
+        if params and params.get("page") == "rss":
+            return "<html>Just a moment...</html>"
+        return f"<table>{row}</table>"
+
+    monkeypatch.setattr(parser, "_get_text", flaky)
+    out = await parser.nyaa_parse("fallback")
+    assert [t.filename for t in _extract("nyaa.si", out)] == ["Fallback Show"]
+    assert seen[0]["page"] == "rss"
+
+
+@pytest.mark.asyncio
+async def test_nyaa_parse_rejects_invalid_html(monkeypatch: Any) -> None:
+    async def challenge(url: str, params: dict[str, str] | None = None) -> str:
+        return "<html>Just a moment...</html>"
+
+    monkeypatch.setattr(parser, "_get_text", challenge)
+    with pytest.raises(httpx2.HTTPError, match="invalid HTML"):
+        await parser.nyaa_parse("show")
+    with pytest.raises(httpx2.HTTPError, match="invalid HTML"):
+        await parser.nyaa_popular()
 
 
 def test_nyaa_rss_rows_decodes_guid_entities() -> None:
@@ -1584,7 +1985,8 @@ def test_nyaa_html_rows_skips_malformed_cells() -> None:
 # ---------------------------------------------------------------------------
 
 X1337_HTML = """<table class="table-list">
-    <tr><td><a href="/torrent/111/1/">Show S01 1080p</a></td>
+    <tr><td><a href="/sub/movies/HD/1/">Movies</a>
+        <a href="/torrent/111/1/">Show S01 1080p</a></td>
         <td class="coll-2 seeds">1,234</td>
         <td class="coll-3 leeches">45</td>
         <td class="coll-4 size">1.2 GiB</td></tr>
@@ -1592,15 +1994,30 @@ X1337_HTML = """<table class="table-list">
         <td class="coll-2 seeds">10</td>
         <td class="coll-3 leeches">5</td>
         <td class="coll-4 size">800 MB</td></tr>
-    <tr><td><a href="/details/333">Not a torrent link</a></td>
+    <tr><td><a href="/sub/unknown/1/">Unknown</a>
+        <a href="/torrent/333/1/">Other</a></td>
+        <td class="coll-2 seeds">1</td>
+        <td class="coll-3 leeches">1</td>
+        <td class="coll-4 size">1 MB</td></tr>
+    <tr><td><a href="/details/444">Not a torrent link</a></td>
         <td class="coll-2 seeds">1</td><td class="coll-3 leeches">1</td></tr>
 </table>"""
 
 
 def test_x1337_rows() -> None:
+    assert parser.X1337_HOSTS == ["1337x.la", "1337x.fi"]
     rows = parser.x1337_rows(X1337_HTML)
-    assert len(rows) == 2
-    assert rows[0] == ["Show S01 1080p", "/torrent/111/1/", "1.2 GiB", "1234", "45"]
+    assert len(rows) == 3
+    assert rows[0] == [
+        "Show S01 1080p",
+        "/torrent/111/1/",
+        "1.2 GiB",
+        "1234",
+        "45",
+        "Video - Movies",
+    ]
+    assert rows[1] == ["Show S01 720p", "/torrent/222/1/", "800 MB", "10", "5", ""]
+    assert rows[2][5] == "Other"
     assert parser.x1337_rows("<p>no table here</p>") == []
 
 
@@ -1624,7 +2041,7 @@ def test_x1337_upload_date() -> None:
 async def test_x1337_fetch_and_detail(monkeypatch: Any) -> None:
     async def flaky(url: str, params: dict[str, str] | None = None) -> str:
         if "good" in url:
-            return f'<a href="magnet:?xt=urn:btih:{MAGNET_40[20:]}" />'
+            return f'<table class="table-list"></table><a href="magnet:?xt=urn:btih:{MAGNET_40[20:]}" />'
         if "nomagnet" in url:
             return "<html><p>no magnet here</p></html>"
         if "invalid" in url:
@@ -1647,9 +2064,21 @@ async def test_x1337_fetch_and_detail(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_x1337_candidates_skips_failed_pages(monkeypatch: Any) -> None:
+    async def fake_fetch(path: str) -> tuple[str, str]:
+        if path == "/bad":
+            raise httpx2.ConnectError("down")
+        return "https://1337x.la", X1337_HTML
+
+    monkeypatch.setattr(parser, "_x1337_fetch", fake_fetch)
+    candidates = await parser._x1337_candidates([("/bad", ""), ("/good", "")], [])
+    assert len(candidates) == 3
+
+
+@pytest.mark.asyncio
 async def test_x1337_parse_browse(monkeypatch: Any) -> None:
     async def fake_fetch(path: str) -> tuple[str, str]:
-        html = X1337_HTML if "popular-movies" in path else "<p>no results</p>"
+        html = X1337_HTML if "trending" in path else "<p>no results</p>"
         return "https://1337xx.to", html
 
     async def fake_detail(base: str, path: str) -> tuple[str, str] | None:
@@ -1659,7 +2088,7 @@ async def test_x1337_parse_browse(monkeypatch: Any) -> None:
     monkeypatch.setattr(parser, "_x1337_detail", fake_detail)
     out = await parser.x1337_parse("")
     torrents = _extract("1337x.to", out)
-    assert len(torrents) == 2
+    assert len(torrents) == 3
     assert torrents[0].category == "Video - Movies"
 
 
@@ -1708,9 +2137,12 @@ async def test_x1337_parse_limits_by_swarm_health(monkeypatch: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_x1337_parse_query(monkeypatch: Any) -> None:
+    seen: list[str] = []
+
     async def fake_fetch(path: str) -> tuple[str, str]:
-        html = X1337_HTML if "Movies" in path else "<p>no results</p>"
-        return "https://1337xx.to", html
+        seen.append(path)
+        html = X1337_HTML if "/search/" in path else "<p>no results</p>"
+        return "https://1337x.la", html
 
     async def fake_detail(base: str, path: str) -> tuple[str, str] | None:
         return f"magnet:?xt=urn:btih:{'d' * 40}&dn=x", "2026-06-26"
@@ -1721,15 +2153,17 @@ async def test_x1337_parse_query(monkeypatch: Any) -> None:
     torrents = _extract("1337x.to", out)
     assert len(torrents) == 2
     assert torrents[0].seeders == 1234
+    assert torrents[0].category == "Video - Movies"
     assert torrents[0].date == "2026-06-26"
-    assert torrents[0].page_url == "https://1337xx.to/torrent/111/1/"
+    assert torrents[0].page_url == "https://1337x.la/torrent/111/1/"
+    assert seen == ["/search/show+s01/1/"]
 
 
 @pytest.mark.asyncio
 async def test_x1337_parse_skips_failed_details(monkeypatch: Any) -> None:
     async def fake_fetch(path: str) -> tuple[str, str]:
-        html = X1337_HTML if "Movies" in path else "<p>no results</p>"
-        return "https://1337xx.to", html
+        html = X1337_HTML if "/search/" in path else "<p>no results</p>"
+        return "https://1337x.la", html
 
     async def fake_detail(base: str, path: str) -> tuple[str, str] | None:
         return None if path == "/torrent/222/1/" else (MAGNET_40, "2026-06-26")
@@ -1743,7 +2177,7 @@ async def test_x1337_parse_skips_failed_details(monkeypatch: Any) -> None:
 @pytest.mark.asyncio
 async def test_x1337_parse_keeps_partial_page_success(monkeypatch: Any) -> None:
     async def fake_fetch(path: str) -> tuple[str, str]:
-        if "popular-movies" in path:
+        if "trending" in path:
             return "https://1337x.example", X1337_HTML
         raise httpx2.ConnectError("down")
 
@@ -1752,7 +2186,7 @@ async def test_x1337_parse_keeps_partial_page_success(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(parser, "_x1337_fetch", fake_fetch)
     monkeypatch.setattr(parser, "_x1337_detail", fake_detail)
-    assert len(_extract("1337x.to", await parser.x1337_parse(""))) == 2
+    assert len(_extract("1337x.to", await parser.x1337_parse(""))) == 3
 
 
 @pytest.mark.asyncio

@@ -305,5 +305,5 @@ class Cache:
             # forever for the torrents users look up most often.
             del self.cache[torrent_id]
             return None
-        item.timestamp = now  # Refresh timestamp for a live entry
+        item.timestamp = now
         return item.torrent

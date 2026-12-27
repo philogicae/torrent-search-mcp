@@ -234,7 +234,6 @@ def _torrent_listing(found_torrents: list[Torrent], *, by_source: bool) -> str:
     blocks: list[str] = []
     for source in sorted(groups, key=lambda s: (_source_rank(s), s)):
         lines = [f"== {source} =="]
-        # Sections read best with the healthiest swarms first.
         ranked = sorted(
             groups[source], key=lambda t: t.seeders + t.leechers, reverse=True
         )
@@ -307,9 +306,9 @@ async def popular_torrents(
 ) -> str:
     """Get the most popular torrents right now across providers with an official top listing.
 
-    Output is grouped per source (thepiratebay.org, uindex.org, 1337x.to, eztvx.to,
-    yts.vg, nyaa.si), keeping up to `per_source` results per site, each site's
-    entries pre-ranked by swarm health.
+    Output is grouped per source (thepiratebay.org, 1337x.to, uindex.org, eztvx.to,
+    yts.vg, nyaa.si, subsplease.org), keeping up to `per_source` results per site,
+    each site's entries pre-ranked by swarm health.
 
     # Response Requirements:
     - Recommend the **top 5-10** results maximum, focused on latest releases.

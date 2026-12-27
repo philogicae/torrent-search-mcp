@@ -64,7 +64,7 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Torrent Search API",
-    description="API server for Torrent Search API.",
+    description="REST API and Web UI server for torrent search.",
     lifespan=_lifespan,
 )
 api_client = TorrentSearchApi()

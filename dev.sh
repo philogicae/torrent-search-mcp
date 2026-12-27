@@ -15,7 +15,7 @@ echo "==> Linting Python code (with autofix)"
 uv run ruff check --fix
 
 echo "==> Type checking"
-uv run ty check
+uv run ty check .
 
 # ---------------------------------------------------------------------------
 # Markdown / HTML checks (config)

@@ -10,7 +10,7 @@ from torrent_search.wrapper.models import Torrent
 
 @pytest.fixture(autouse=True)
 def hermetic_env(monkeypatch: Any) -> None:
-    """Ambient .env (auto-loaded by uv run) must not flip module constants."""
+    """Ambient .env (loaded on package import) must not flip module constants."""
     monkeypatch.setattr(api_server, "_PRUNE_MAGNET_LINKS", False)
     monkeypatch.setattr(api_server, "_TELEGRAM_BOT_HANDLE", None)
     monkeypatch.setattr(api_server, "_TELEGRAM_BOT_TOKEN", None)

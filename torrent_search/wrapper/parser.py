@@ -42,7 +42,7 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-TIMEOUT = httpx2.Timeout(20)
+TIMEOUT = httpx2.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_REDIRECTS = 5
 MAX_MAGNET_LENGTH = 4096
@@ -294,7 +294,7 @@ async def _read_response_text(response: httpx2.Response) -> str:
 
 
 def _next_source_url(current_url: str, location: str) -> str:
-    """Resolve a redirect only within the same HTTP(S) host."""
+    """Resolve a redirect only within the same HTTP(S) host and port."""
     if not location:
         raise httpx2.HTTPError("redirect without a location")
     next_url = urljoin(current_url, location)
@@ -303,36 +303,75 @@ def _next_source_url(current_url: str, location: str) -> str:
     if (
         target.scheme not in {"http", "https"}
         or target.hostname != current.hostname
+        or target.port != current.port
+        or target.username is not None
+        or target.password is not None
         or (current.scheme == "https" and target.scheme != "https")
     ):
         raise httpx2.HTTPError("unsafe source redirect")
     return next_url
 
 
+RETRY_STATUS = frozenset({429, 502, 503, 504})
+MAX_RETRY_DELAY = 10.0
+
+
+def _retry_after_seconds(value: str | None, fallback: float) -> float:
+    """Parse a Retry-After header (seconds or HTTP date), capped for source budgets."""
+    if not value:
+        return fallback
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return fallback
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    return min(max(seconds, 0.0), MAX_RETRY_DELAY)
+
+
 async def _get_text(url: str, params: dict[str, str] | None = None) -> str:
     last_error: httpx2.TransportError | None = None
     for attempt in range(RETRY_ATTEMPTS):
+        retry_delay: float | None = None
         try:
             current_url = url
+            request_params = params
             for _ in range(MAX_REDIRECTS + 1):
                 async with _get_client().stream(
-                    "GET", current_url, params=params
+                    "GET", current_url, params=request_params
                 ) as response:
                     if 300 <= response.status_code < 400:
                         current_url = _next_source_url(
                             current_url, response.headers.get("location", "")
                         )
+                        request_params = None
                         continue
+                    if (
+                        response.status_code in RETRY_STATUS
+                        and attempt + 1 < RETRY_ATTEMPTS
+                    ):
+                        retry_delay = _retry_after_seconds(
+                            response.headers.get("retry-after"),
+                            RETRY_DELAY * (attempt + 1),
+                        )
+                        break
                     response.raise_for_status()
                     return await _read_response_text(response)
-            raise httpx2.HTTPError("too many source redirects")
+            else:
+                raise httpx2.HTTPError("too many source redirects")
         except httpx2.TransportError as e:
-            # Only connection resets are worth an immediate retry; retrying a
+            # Only connection failures are worth an immediate retry; retrying a
             # read timeout would consume the source's 30s budget twice.
             last_error = e
             if not isinstance(e, httpx2.ConnectError) or attempt + 1 >= RETRY_ATTEMPTS:
                 break
-            await asyncio.sleep(RETRY_DELAY * (attempt + 1))
+            retry_delay = RETRY_DELAY * (attempt + 1)
+        if retry_delay is not None:
+            await asyncio.sleep(retry_delay)
     if last_error is not None:
         raise last_error
     raise RuntimeError("request retry loop exhausted")  # pragma: no cover
@@ -366,17 +405,19 @@ def _remember_host(hosts: list[str], host: str) -> None:
 
 
 async def _first_host(
-    hosts: list[str], path: str, params: dict[str, str] | None = None
+    hosts: list[str],
+    path: str,
+    params: dict[str, str] | None = None,
+    *,
+    validate: Callable[[str], bool] | None = None,
 ) -> tuple[str, str]:
-    """Fetch a path through a mirror rotation; returns the working (host, text).
-
-    The last host that answered is tried first next time: mirrors that 403 or
-    redirect cost several wasted round trips per fetch otherwise.
-    """
+    """Fetch a path through a mirror rotation; returns the working (host, text)."""
     last_error: Exception | None = None
     for host in _ordered_hosts(hosts):
         try:
             text = await _get_text(f"https://{host}{path}", params)
+            if validate is not None and not validate(text):
+                raise httpx2.HTTPError("invalid source response")
         except (httpx2.HTTPError, ValueError) as e:
             last_error = e
             continue
@@ -444,6 +485,12 @@ def _rss_field(item: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _is_rss(text: str) -> bool:
+    """True when the response starts like an RSS or Atom feed."""
+    head = text[:2048].lower()
+    return "<rss" in head or "<feed" in head
+
+
 def extract_torrents(texts: list[str]) -> list[Torrent]:
     """
     Extract torrents from the parsed texts.
@@ -461,8 +508,7 @@ def extract_torrents(texts: list[str]) -> list[Torrent]:
             continue
         source = source.removeprefix("SOURCE -> ")
         if content.startswith("No results"):
-            # _format() emits this marker on its own; a filename containing
-            # the words must not blank the whole source.
+            # Standalone marker from _format(); filenames may contain the words.
             continue
         data = content.splitlines()
         headers = data[0].split(";")
@@ -471,14 +517,10 @@ def extract_torrents(texts: list[str]) -> list[Torrent]:
                 values = line.split(";")
                 if len(values) > len(headers):
                     extra_count = len(values) - len(headers)
-                    # If extra values are at the end (trailing empty), just trim them
+                    # Trim trailing empty values, or join mid-row overflow into the filename.
                     if all(not v.strip() for v in values[len(headers) :]):
                         values = values[: len(headers)]
                     elif len(values) > 1:
-                        # Extra values mid-row (e.g. a ';' inside a filename):
-                        # the extra fields right after the filename are joined
-                        # back into it; the tail beyond the header length is
-                        # dropped by zip
                         filename_parts = values[1 : 1 + extra_count]
                         values[1] = " - ".join(filename_parts)
                         del values[2 : 1 + extra_count]
@@ -495,36 +537,21 @@ def extract_torrents(texts: list[str]) -> list[Torrent]:
 # ---------------------------------------------------------------------------
 # 1337x - HTML scrape with mirror rotation
 # ---------------------------------------------------------------------------
-X1337_HOSTS = [
-    # Mirrors are tried in order, then the last one that answered is preferred
-    # (see _first_host). 1337x.la is currently the only host serving plain
-    # HTTP again; the Cloudflare-fronted mirrors answer a JS challenge (403).
-    "1337x.la",
-    "1337x.to",
-    "1337x.st",
-    "x1337x.ws",
-    "www.1337xx.to",
-    "1337xx.to",
-]
+X1337_HOSTS = ["1337x.la", "1337x.fi"]
 X1337_STOP_WORDS = {"the", "a", "an", "of", "and", "or", "to"}
-X1337_CATEGORIES = [
-    ("Movies", "Video - Movies"),
-    ("TV", "Video - TV shows"),
-    ("Games", "Games"),
-    ("Apps", "Applications"),
-    ("Music", "Audio"),
-    ("Anime", "Anime"),
-]
-X1337_POPULAR = [
-    ("/popular-movies", "Video - Movies"),
-    ("/popular-tv", "Video - TV shows"),
-    ("/popular-games", "Games"),
-    ("/popular-apps", "Applications"),
-    ("/popular-music", "Audio"),
-    ("/popular-anime", "Anime"),
-]
-# Detail pages are one request each; cap them so a wide query cannot turn one
-# source into hundreds of round trips (the source timeout would cut it anyway).
+X1337_SUBCATEGORIES = {
+    "movies": "Video - Movies",
+    "tv": "Video - TV shows",
+    "games": "Games",
+    "apps": "Applications",
+    "music": "Audio",
+    "anime": "Anime",
+    "documentaries": "Video - Documentaries",
+    "other": "Other",
+    "xxx": "XXX",
+}
+X1337_POPULAR = [("/trending", "")]
+# Cap detail-page requests so a wide query cannot fan out into hundreds of fetches.
 X1337_MAX_DETAILS = 40
 X1337_SEARCH_PAGES = 1
 
@@ -545,10 +572,7 @@ X1337_MONTHS = {
 
 
 def x1337_rows(html_text: str) -> list[list[str]]:
-    """Parse the search-result table from a 1337x category page.
-
-    Returns rows of [name, torrent_path, size, seeders, leechers].
-    """
+    """Parse a 1337x listing table; returns [name, path, size, seeds, leechers, category]."""
     start = html_text.find("table-list")
     if start < 0:
         return []
@@ -568,6 +592,12 @@ def x1337_rows(html_text: str) -> list[list[str]]:
         leech_match = re.search(
             r'class="coll-3 leeches[^"]*">\s*([\d,]+)', tr, re.IGNORECASE
         )
+        sub_match = re.search(r'href=["\']/sub/([^/"\']+)', tr, re.IGNORECASE)
+        category = (
+            X1337_SUBCATEGORIES.get(sub_match.group(1).lower(), "Other")
+            if sub_match
+            else ""
+        )
         rows.append(
             [
                 html.unescape(link_match.group(2).strip()),
@@ -575,6 +605,7 @@ def x1337_rows(html_text: str) -> list[list[str]]:
                 size_match.group(1) if size_match else "N/A",
                 seeds_match.group(1).replace(",", "") if seeds_match else "0",
                 leech_match.group(1).replace(",", "") if leech_match else "0",
+                category,
             ]
         )
     return rows
@@ -595,32 +626,25 @@ def x1337_upload_date(html_text: str) -> str:
     return f"{2000 + int(match.group(3))}-{month:02d}-{int(match.group(2)):02d}"
 
 
-X1337_DETAIL_CONCURRENCY = 8
+X1337_DETAIL_CONCURRENCY = 2
 _x1337_detail_slots = asyncio.Semaphore(X1337_DETAIL_CONCURRENCY)
 
 
 async def _x1337_fetch(path: str) -> tuple[str, str]:
-    """Fetch a 1337x path through the mirror rotation; returns (base, html)."""
-    host, detail_html = await _first_host(X1337_HOSTS, path)
-    return f"https://{host}", detail_html
+    """Fetch a 1337x path and return (base, html)."""
+    host, html_text = await _first_host(
+        X1337_HOSTS, path, validate=lambda text: "table-list" in text
+    )
+    return f"https://{host}", html_text
 
 
 async def _x1337_detail(base: str, path: str) -> tuple[str, str] | None:
-    """Fetch a torrent page and return (magnet, date); None on failure.
-
-    The listing host is tried first; if it fails, the regular mirror rotation
-    gets one chance so a single dead mirror cannot drop every detail page.
-    Detail fetches are bounded to keep the mirror hosts from throttling the
-    whole listing.
-    """
+    """Fetch a torrent page and return (magnet, date); None on failure."""
     async with _x1337_detail_slots:
         try:
             detail_html = await _get_text(f"{base}{path}")
         except httpx2.HTTPError:
-            try:
-                _, detail_html = await _first_host(X1337_HOSTS, path)
-            except httpx2.HTTPError:
-                return None
+            return None
     magnet_match = re.search(
         r"magnet:\?xt=urn:btih:[^\"'<>\s]+", detail_html, re.IGNORECASE
     )
@@ -646,7 +670,7 @@ async def _x1337_candidates(
     errors = [page for page in pages if isinstance(page, BaseException)]
     if errors and len(errors) == len(pages):
         raise errors[0]
-    for (_, category), page in zip(paths, pages):
+    for (_, path_category), page in zip(paths, pages):
         if isinstance(page, BaseException):
             continue
         base, list_html = page
@@ -656,7 +680,7 @@ async def _x1337_candidates(
                 row for row in source_rows if all(t in row[0].lower() for t in tokens)
             ]
         for row in source_rows:
-            # The same torrent can show up on more than one category/page.
+            category = row[5] or path_category or "Other"
             candidates.setdefault(row[1], (base, category, row))
     return sorted(
         candidates.values(),
@@ -675,7 +699,7 @@ async def _x1337_format_details(candidates: list[_X1337Candidate]) -> str:
     for (base, category, row), detail in zip(candidates, details):
         if isinstance(detail, BaseException) or detail is None:
             continue
-        name, path, size, seeds, leeches = row
+        name, path, size, seeds, leeches, _ = row
         magnet, date = detail
         results.append(
             _row(
@@ -698,8 +722,7 @@ async def x1337_parse(query: str, max_items: int | None = None) -> str:
     if q:
         encoded = quote(q, safe="").replace("%20", "+")
         paths = [
-            (f"/category-search/{encoded}/{category}/{page}/", label)
-            for category, label in X1337_CATEGORIES
+            (f"/search/{encoded}/{page}/", "")
             for page in range(1, X1337_SEARCH_PAGES + 1)
         ]
     else:
@@ -838,6 +861,7 @@ def eztv_rows(data: dict[str, Any]) -> list[list[str]]:
         magnet = (
             provided
             if magnet_info_hash(provided) == info_hash
+            and len(provided) <= MAX_MAGNET_LENGTH
             else build_magnet(info_hash, name)
         )
         rows.append(
@@ -855,14 +879,12 @@ def eztv_rows(data: dict[str, Any]) -> list[list[str]]:
     return rows
 
 
-EZTV_HOSTS = ["eztvx.to", "eztv.wf", "eztv.yt"]
+EZTV_HOSTS = ["eztvx.to", "eztv1.xyz", "eztv.wf", "eztv.tf", "eztv.yt"]
 EZTV_PAGES = 2
 
 
 async def eztv_parse(query: str) -> str:
-    # ponytail: the EZTV API has no query search (it ignores `q`), so queries
-    # are matched client-side against the latest releases. Two pages double
-    # the candidate pool without slowing the source much (parallel fetch).
+    # API ignores query parameters; filter the latest releases client-side.
     pages = await _gather_pages(
         _first_json(
             EZTV_HOSTS,
@@ -913,20 +935,25 @@ def fitgirl_rows(xml: str) -> list[list[str]]:
     return rows
 
 
+async def _fitgirl_fetch(url: str) -> str:
+    xml = await _get_text(url)
+    if not _is_rss(xml):
+        raise httpx2.HTTPError("invalid RSS response")
+    return xml
+
+
 async def fitgirl_parse(query: str) -> str:
     base = "https://fitgirl-repacks.site"
     q = query.strip()
     if q:
-        url = f"{base}/?s={quote(q, safe='')}&feed=rss2"
         try:
-            xml = await _get_text(url)
+            xml = await _fitgirl_fetch(f"{base}/?s={quote(q, safe='')}&feed=rss2")
         except httpx2.HTTPError:
-            xml = await _get_text(f"{base}/feed/")
+            xml = await _fitgirl_fetch(f"{base}/feed/")
     else:
-        xml = await _get_text(f"{base}/feed/")
+        xml = await _fitgirl_fetch(f"{base}/feed/")
     rows = fitgirl_rows(xml)
-    # WordPress search matches post bodies too, so it returns loosely related
-    # games; keep only titles that actually contain the query tokens.
+    # WordPress search matches bodies too; keep title matches only.
     if q:
         rows = [row for row in rows if _matches_query(row[0], q)]
     return _format(rows)
@@ -958,15 +985,19 @@ def nyaa_rss_rows(xml: str) -> list[list[str]]:
     return rows
 
 
+NYAA_HOSTS = ["nyaa.si", "nyaa.net"]
+
+
 async def nyaa_parse(query: str) -> str:
+    rss_params = {"page": "rss", "q": query, "c": "0_0", "f": "0"}
     try:
-        xml = await _get_text(
-            "https://nyaa.si/", {"page": "rss", "q": query, "c": "0_0", "f": "0"}
-        )
+        _, xml = await _first_host(NYAA_HOSTS, "/", rss_params, validate=_is_rss)
     except httpx2.HTTPError:
         html_text = await _get_text(
             "https://nyaa.si/", {"q": query, "s": "seeders", "o": "desc"}
         )
+        if "<table" not in html_text.lower():
+            raise httpx2.HTTPError("invalid HTML response")
         return _format(nyaa_html_rows(html_text))
     return _format(nyaa_rss_rows(xml))
 
@@ -1036,6 +1067,8 @@ def nyaa_html_rows(html_text: str) -> list[list[str]]:
 async def nyaa_popular() -> str:
     """Most seeded listings; the HTML page honors sorting, the RSS feed does not."""
     html_text = await _get_text(NYAA_POPULAR_URL, NYAA_POPULAR_PARAMS)
+    if "<table" not in html_text.lower():
+        raise httpx2.HTTPError("invalid HTML response")
     return _format(nyaa_html_rows(html_text))
 
 
@@ -1094,6 +1127,31 @@ def subsplease_rows(data: dict[str, Any]) -> list[list[str]]:
     return rows
 
 
+def subsplease_rss_rows(xml: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for item in re.split(r"<item(?:\s[^>]*)?>", xml, flags=re.IGNORECASE)[1:]:
+        name = html.unescape(_rss_field(item, "title"))
+        magnet = html.unescape(_rss_field(item, "link"))
+        if not name or not is_magnet_link(magnet):
+            continue
+        rows.append(
+            _row(
+                name,
+                "Anime",
+                html.unescape(_rss_field(item, "subsplease:size")) or "N/A",
+                0,
+                0,
+                None,
+                _rss_field(item, "pubDate"),
+                magnet,
+            )
+        )
+    return rows
+
+
+SUBS_HOSTS = ["subsplease.org", "www.subsplease.org"]
+
+
 async def subsplease_parse(query: str) -> str:
     q = query.strip()
     params: dict[str, str] = {"tz": "UTC"}
@@ -1102,15 +1160,23 @@ async def subsplease_parse(query: str) -> str:
         params["s"] = q
     else:
         params["f"] = "latest"
-    data = await _get_json("https://subsplease.org/api/", params)
+    try:
+        data = await _first_json(SUBS_HOSTS, "/api/", params)
+    except (httpx2.HTTPError, ValueError):
+        _, xml = await _first_host(SUBS_HOSTS, "/rss/", validate=_is_rss)
+        rows = subsplease_rss_rows(xml)
+        if q:
+            rows = [row for row in rows if _matches_query(row[0], q)]
+        return _format(rows)
     return _format(subsplease_rows(data if isinstance(data, dict) else {}))
 
 
 # ---------------------------------------------------------------------------
 # uindex.org - browse top list (search endpoint is Cloudflare-challenged)
 # ---------------------------------------------------------------------------
-UINDEX_TOP_URL = "https://uindex.org/top.php"
-UINDEX_QUERY_RANGES = ("", "?t=30d", "?t=all")
+UINDEX_HOSTS = ["uindex.org", "uindex.net"]
+UINDEX_PATH = "/top.php"
+UINDEX_QUERY_RANGES = ("", "?t=24h", "?t=30d", "?t=3m", "?t=6m", "?t=1y", "?t=all")
 
 
 def uindex_rows(html_text: str) -> list[list[str]]:
@@ -1134,8 +1200,8 @@ def uindex_rows(html_text: str) -> list[list[str]]:
         )
         size_match = re.search(r'<td class="c-size">([^<]+)</td>', tr)
         date_match = re.search(r'<td class="c-age"><time datetime="([^"]+)"', tr)
-        seeds_match = re.search(r'<span class="uk-s">([\d,]+)</span>', tr)
-        leech_match = re.search(r'<span class="uk-l">([\d,]+)</span>', tr)
+        seeds_match = re.search(r'<span class="uk-s(?:\s[^"]*)?">([\d,]+)</span>', tr)
+        leech_match = re.search(r'<span class="uk-l(?:\s[^"]*)?">([\d,]+)</span>', tr)
         rows.append(
             _row(
                 html.unescape(sub(r"<[^>]+>", " ", name_match.group(2))).strip(),
@@ -1153,21 +1219,26 @@ def uindex_rows(html_text: str) -> list[list[str]]:
 
 
 async def uindex_parse(query: str) -> str:
-    # /search.php stays Cloudflare-challenged for non-browsers, but top.php is
-    # open and carries magnets inline; queries are matched against the 7-day,
-    # 30-day and all-time top lists (only the 7-day list for the popular view).
+    # /search.php is Cloudflare-challenged; filter the open top lists client-side
+    # (popular uses the default 7-day list only).
     q = query.strip()
     suffixes = UINDEX_QUERY_RANGES if q else ("",)
     pages = await _gather_pages(
-        _get_text(f"{UINDEX_TOP_URL}{suffix}") for suffix in suffixes
+        _first_host(
+            UINDEX_HOSTS,
+            f"{UINDEX_PATH}{suffix}",
+            validate=lambda text: 'class="c-rank"' in text,
+        )
+        for suffix in suffixes
     )
     rows: list[list[str]] = []
     seen: set[str] = set()
-    for page in pages:
+    for _, page in pages:
         for row in uindex_rows(page):
-            if row[7] in seen:
+            key = magnet_info_hash(row[7]) or row[7]
+            if key in seen:
                 continue
-            seen.add(row[7])
+            seen.add(key)
             rows.append(row)
     if q:
         rows = [row for row in rows if _matches_query(row[0], q)]
@@ -1177,7 +1248,7 @@ async def uindex_parse(query: str) -> str:
 # ---------------------------------------------------------------------------
 # yts.mx - JSON API
 # ---------------------------------------------------------------------------
-YTS_HOSTS = ["yts.rs", "yts.pw", "yts.mx"]
+YTS_HOSTS = ["movies-api.accel.li", "yts.pw"]
 YTS_PAGES = 2
 
 
@@ -1206,6 +1277,12 @@ def yts_rows(data: dict[str, Any]) -> list[list[str]]:
                 x for x in (torrent.get("quality"), torrent.get("type")) if x
             )
             filename = f"{title} [{tag}]" if tag else title
+            date = (
+                movie.get("date_uploaded_unix")
+                or movie.get("date_uploaded")
+                or torrent.get("date_uploaded_unix")
+                or torrent.get("date_uploaded")
+            )
             rows.append(
                 _row(
                     filename,
@@ -1214,8 +1291,9 @@ def yts_rows(data: dict[str, Any]) -> list[list[str]]:
                     torrent.get("seeds"),
                     torrent.get("peers"),
                     None,
-                    movie.get("date_uploaded_unix"),
+                    date,
                     build_magnet(info_hash, filename),
+                    page_url=movie.get("url"),
                 )
             )
     return rows
@@ -1247,17 +1325,14 @@ async def yts_parse(query: str, *, sort_by: str = "") -> str:
 # ---------------------------------------------------------------------------
 # Popular listings
 # ---------------------------------------------------------------------------
-# Sources exposing a top/popular listing. Each entry accepts the requested
-# per-source limit and returns the same CSV text contract as the search parsers.
+# Top/popular listings in the shared CSV text format. Only 1337x consumes the
+# requested limit; the scraper caps every source afterwards.
 POPULAR_SOURCES: dict[str, Callable[[int | None], Awaitable[str]]] = {
-    "apibay.org": lambda _: apibay_parse(""),  # official TPB top100 (movies + HD)
-    "uindex.org": lambda _: uindex_parse(""),  # site-wide top list, magnets inline
-    "1337x.to": lambda limit: x1337_parse(
-        "", max_items=limit
-    ),  # popular movies + TV pages
-    # Most downloaded movies: YTS accepts seeds/peers but ignores them (they
-    # fall back to newest uploads, which are mostly unseeded).
+    "apibay.org": lambda _: apibay_parse(""),
+    "uindex.org": lambda _: uindex_parse(""),
+    "1337x.to": lambda limit: x1337_parse("", max_items=limit),
     "yts.mx": lambda _: yts_parse("", sort_by="download_count"),
-    "nyaa.si": lambda _: nyaa_popular(),  # HTML page honors seed sorting, RSS does not
-    "eztvx.to": lambda _: eztv_parse(""),  # latest releases as candidate pool
+    "nyaa.si": lambda _: nyaa_popular(),
+    "eztvx.to": lambda _: eztv_parse(""),
+    "subsplease.org": lambda _: subsplease_parse(""),
 }

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from time import time
 from typing import Literal
 
+import httpx2
+
 from .models import Torrent, dedupe_torrents
 from .parser import (
     POPULAR_SOURCES,
@@ -25,8 +27,7 @@ from .parser import (
 # ---------------------------------------------------------------------------
 # Websites Registry
 # ---------------------------------------------------------------------------
-# Every source is fetched over plain HTTP by its parser (see parser.py) and
-# normalized to the same CSV text contract.
+# Scrape key -> parser producing the shared CSV text contract.
 WEBSITES: dict[str, SourceParser] = {
     "nyaa.si": nyaa_parse,
     "yts.mx": yts_parse,
@@ -43,9 +44,8 @@ WEBSITES: dict[str, SourceParser] = {
 # ---------------------------------------------------------------------------
 logger = logging.getLogger("Torrent Search")
 
-SOURCE_TIMEOUT: float = (
-    30.0  # hard cap per source per request (yts mirror alone can take ~20s)
-)
+# Hard cap per source per request (a slow mirror can take ~20s).
+SOURCE_TIMEOUT: float = 30.0
 
 
 SourceStatus = Literal["ok", "empty", "timeout", "error"]
@@ -61,8 +61,7 @@ class SourceOutcome:
 
 
 # Fresh window shared by the per-source listings and the aggregate popular
-# cache. Once it expires, the next popular request refetches the stale sources
-# before answering; a failed refetch falls back to the last known-good listing.
+# cache; failed refreshes may serve the last known-good listing for up to 24h.
 POPULAR_TTL: float = 300.0
 POPULAR_STALE_MAX: float = 24 * 3600.0
 # source -> (fetched_at, per_source used for the fetch, listing text)
@@ -86,7 +85,7 @@ async def _scrape_source_outcome(
         return f"SOURCE -> {source}\n{processed_text}", SourceOutcome(
             source, status, rows
         )
-    except (TimeoutError, AsyncioTimeoutError):
+    except (TimeoutError, AsyncioTimeoutError, httpx2.TimeoutException):
         logger.warning("Source %s timed out after %.1fs.", source, SOURCE_TIMEOUT)
         return None, SourceOutcome(source, "timeout")
     except Exception as e:  # noqa: BLE001 - keep the source out of the search
@@ -122,7 +121,7 @@ async def _fetch_popular_text(
         logger.debug(
             "Popular source %s returned %d rows in %.2fs.",
             name,
-            max(text.count("\n"), 0),
+            text.count("\n"),
             time() - started,
         )
         return f"SOURCE -> {name}\n{text}"
@@ -160,8 +159,7 @@ async def _popular_source(
     if text is not None:
         _popular_cache[name] = (time(), per_source, text)
         return text
-    # Failed refresh: keep the source in the listing with its last known-good
-    # text when that text covers the request, instead of dropping the section.
+    # Failed refresh: keep the last known-good listing when it covers the request.
     if (
         entry is not None
         and _popular_covers(entry[1], per_source)
@@ -180,16 +178,16 @@ async def popular_torrents(
     Get the current top/popular listings from all supporting sources.
 
     Uses only plain HTTP endpoints. A source listing older than ``POPULAR_TTL``
-    (5 minutes) is refetched before the aggregate is returned; an explicit
-    ``refresh`` bypasses every cached listing.
+    (5 minutes) is refetched before the aggregate is returned; a failed refresh
+    may serve the last known-good listing for up to 24 hours.
 
     Args:
         sources: List of valid sources to include.
         per_source: Optional maximum number of results kept per source
             (best first). None keeps everything the source returned.
-        refresh: When true, every source is fetched again (no cache is read)
-            and its cached listing is replaced. Used by the Web UI POPULAR
-            button so a click always re-scrapes.
+        refresh: When true, every source is fetched again and its cached listing
+            is replaced; on failure the stale listing may still be used. Used by
+            the Web UI POPULAR button.
 
     Returns:
         A list of torrent results ranked by seeders + leechers.

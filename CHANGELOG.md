@@ -1,34 +1,52 @@
+## [4.9.0] - 2026-12-27
+
+### 🐛 Bug Fixes
+
+- Fix: restore source parsing with verified mirrors and fallbacks, refresh dependencies and bump 4.9.0
+
+- torrent_search/wrapper/parser.py: fix UIndex seed classes/ranges/dedupe, move 1337x to `/search/` + `/trending` with `1337x.la`→`1337x.fi`, switch YTS to `movies-api.accel.li`→`yts.pw` with ISO dates/page URLs, order EZTV mirrors and cap magnets, add Nyaa/SubsPlease/UIndex host rotation, SubsPlease RSS fallback/popular listing, and HTTP retries/validation/redirect hardening.
+- torrent_search/wrapper/scraper.py: classify httpx timeouts as timeout and document the 24h stale popular fallback.
+- tests/test_parser.py, tests/test_scraper.py: cover mirror rotations, feed/HTML fallbacks, HTTP retries and timeout classification.
+- torrent_search/api_server.py, torrent_search/mcp_server.py, torrent_search/static/index.html, torrent_search/wrapper/{api_client,models,telegram_auth}.py: align docs/comments with current source/cache/auth behavior.
+- README.md, AGENTS.md, approve.sh: update source/mirror/cache/flag documentation and pairing-code terminology.
+- pyproject.toml, uv.lock: bump 4.8.0→4.9.0 and refresh dependencies (FastAPI 0.169, FastMCP 4.2.11, httpx2 2.18.2, ty 1.5.0, uvicorn 0.58).
+- dev.sh: run `ty check .` so the parent workspace `ty.toml` does not pull sibling repositories into checks.
+- tests/conftest.py: update the `.env` loading comment.
+
+### ⚙️ Miscellaneous Tasks
+
+- Chore: bump deps
+
 ## [4.8.0] - 2026-12-09
 
 ### 🐛 Bug Fixes
 
-- UIndex: parse the redesigned top-list markup and use the inline `<time datetime>` UTC date instead of relative ages, restoring popular listings and tri-source search.
-- YTS: validate each mirror's JSON before accepting it, so a Cloudflare/HTML page no longer masks a working mirror; add `yts.pw` and start the rotation with live mirrors.
-- EZTV: rotate across `eztvx.to`, `eztv.wf` and `eztv.yt` instead of relying on a single host.
+- Fix: restore UIndex parsing after its top-list redesign, add YTS/EZTV mirror rotation, refresh dependencies and bump 4.8.0
 
-### 🚀 Features
-
-- UIndex: match queries against the 7-day, 30-day and all-time top lists, deduplicated by magnet.
-- Fetching: shared page-gathering helper skips failed pages and raises only when every page fails.
-
-### ⚙️ Miscellaneous Tasks
-
-- Refactor: remove the unused `_get_first` helper and simplify source row counting.
-- Chore: refresh dependencies (FastAPI 0.166, FastMCP 4.2.7, httpx2 2.18.1, ty 1.3.0, uvicorn 0.56) and bump 4.7.0→4.8.0.
+- torrent_search/wrapper/parser.py: parse the redesigned UIndex table with exact UTC dates, search its 7-day/30-day/all-time tops, validate mirror JSON for YTS/EZTV, rotate EZTV hosts, share page gathering and drop `_get_first`.
+- torrent_search/wrapper/scraper.py: remove the redundant row-count clamp.
+- tests/test_parser.py: cover the new UIndex markup/ranges, mirror JSON fallback/rotation, page gathering and non-dict EZTV pages.
+- pyproject.toml, uv.lock: bump 4.7.0→4.8.0 and refresh dependencies (FastAPI 0.166, FastMCP 4.2.7, httpx2 2.18.1, ty 1.3.0, uvicorn 0.56).
+- CHANGELOG.md, README.md: document the 4.8.0 fixes, mirror rotation and UIndex ranges.
 
 ## [4.7.0] - 2026-11-29
 
 ### 🚀 Features
 
-- Search quality: canonical hex/base32 info hashes, stable result IDs, tracker merging, bounded magnets, per-source spread, reliable cache-miss resolution and richer parser fallbacks.
-- Agent UX: per-source outcomes in REST headers and MCP summaries, including partial and total source failures.
-- WebApp: explicit loading/empty/error/partial states, retry, preserved backend ranking, progressive Popular lists, keyboard-accessible mobile accordions and local vendor dependencies.
-- Security: optional MCP HTTP/SSE Bearer auth, same-host redirects, stricter Telegram challenge/session handling, no session token in JavaScript or logs, CSP and HSTS.
-- Compatibility: Python 3.10 and 3.14 test suites pass with 100% coverage.
+- Feat: harden search parsing and auth, improve agent/web UX, vendor UI dependencies, bump 4.7.0
+
+- pyproject.toml, uv.lock: bump 4.6.2→4.7.0, refresh dependencies, drop stale authlib warning filter
+- wrapper/models.py, utils.py, parser.py: canonical info hashes, stable IDs, bounded tracker merging, stricter magnets and parser fallbacks
+- wrapper/api_client.py, scraper.py: race-safe single-flight, source outcomes, reliable cache-miss resolution, popular deduplication and source filtering
+- api_server.py, mcp_server.py, **main**.py, compose.yaml, .env.example: optional MCP Bearer auth, Telegram hardening, CSP/HSTS and remote diagnostics
+- static/index.html, static/vendor: improved loading/error/partial UX, restored orbit animation, mobile accessibility and local UI dependencies
+- tests: 328 tests with 100% coverage on Python 3.10 and 3.14
+- README.md, AGENTS.md, CHANGELOG.md: document security, configuration and release behavior
+- .gitignore: ignore local Playwright and test artifacts
 
 ### ⚙️ Miscellaneous Tasks
 
-- Chore: bump 4.6.2→4.7.0 and refresh dependencies.
+- Chore: update changelog
 
 ## [4.6.2] - 2026-11-06
 
